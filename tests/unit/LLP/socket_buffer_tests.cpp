@@ -20,9 +20,11 @@ ________________________________________________________________________________
 #include <LLP/types/miner.h>
 #include <LLP/types/stateless_miner_connection.h>
 #include <LLP/include/mining_tls.h>
+#include <LLP/include/peer_tls_pins.h>
 #include <LLC/include/x509_cert.h>
 
 #include <Util/include/args.h>
+#include <Util/include/config.h>
 #include <Util/include/runtime.h>
 
 #include <openssl/ssl.h>
@@ -35,6 +37,7 @@ ________________________________________________________________________________
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 
 #ifndef WIN32
 #include <sys/socket.h>
@@ -42,6 +45,7 @@ ________________________________________________________________________________
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #endif
 
 
@@ -233,6 +237,137 @@ TEST_CASE("Mining TLS supports ChaCha preference and AES fallback", "[socket][tl
     SECTION("TLS 1.3 AES") {
         CheckTLSFrames<LLP::Connection>({253, 0, 0, 0, 0}, TLS1_3_VERSION, true);
     }
+}
+
+TEST_CASE("TLS peer pins persist and reject changed identities", "[socket][tls][peer-pins]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Session = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    const std::string pattern = config::GetDataDir() + "peer-pin-test-XXXXXX";
+    std::vector<char> directory(pattern.begin(), pattern.end());
+    directory.push_back('\0');
+    REQUIRE(::mkdtemp(directory.data()) != nullptr);
+    struct Cleanup
+    {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            std::error_code error;
+            for(const auto& entry : std::filesystem::directory_iterator(path, error))
+                std::filesystem::remove(entry.path(), error);
+            std::filesystem::remove(path, error);
+        }
+    } cleanup{directory.data()};
+    std::vector<char> otherDirectory(pattern.begin(), pattern.end());
+    otherDirectory.push_back('\0');
+    REQUIRE(::mkdtemp(otherDirectory.data()) != nullptr);
+    Cleanup otherCleanup{otherDirectory.data()};
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context restarted(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context replacement(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    REQUIRE(client);
+    REQUIRE(server);
+    REQUIRE(restarted);
+    REQUIRE(replacement);
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    const std::string endpoint = "127.0.0.1:19000";
+    LLP::PeerTLSPins pins(cleanup.path);
+    LLP::PeerTLSPins otherIdentity(otherCleanup.path);
+    std::string error;
+    REQUIRE(pins.InitializeIdentity(server.get(), error));
+    REQUIRE(otherIdentity.InitializeIdentity(replacement.get(), error));
+    REQUIRE(pins.Status(endpoint, error) == LLP::PeerPinStatus::Unknown);
+
+    auto verify = [&](SSL_CTX* serverContext, LLP::PeerTLSPins& store)
+    {
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        Session peer(SSL_new(client.get()), SSL_free);
+        Session listener(SSL_new(serverContext), SSL_free);
+        REQUIRE(peer);
+        REQUIRE(listener);
+        REQUIRE(SSL_set_fd(peer.get(), fds[0]) == 1);
+        REQUIRE(SSL_set_fd(listener.get(), fds[1]) == 1);
+        auto accepting = std::async(std::launch::async, [&] { return SSL_accept(listener.get()); });
+        REQUIRE(SSL_connect(peer.get()) == 1);
+        REQUIRE(accepting.get() == 1);
+        const auto result = store.VerifyAndPin(peer.get(), endpoint, error);
+        peer.reset();
+        listener.reset();
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return result;
+    };
+
+    REQUIRE(verify(server.get(), pins) == LLP::PeerPinResult::FirstContact);
+    REQUIRE(pins.Status(endpoint, error) == LLP::PeerPinStatus::Pinned);
+    LLP::PeerTLSPins afterRestart(cleanup.path);
+    REQUIRE(afterRestart.InitializeIdentity(restarted.get(), error));
+    REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Verified);
+    REQUIRE(verify(replacement.get(), afterRestart) == LLP::PeerPinResult::Mismatch);
+    REQUIRE_FALSE(error.empty());
+    REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Verified);
+
+    std::filesystem::path pinPath;
+    for(const auto& entry : std::filesystem::directory_iterator(cleanup.path))
+        if(entry.path().extension() == ".pin")
+            pinPath = entry.path();
+    REQUIRE_FALSE(pinPath.empty());
+    REQUIRE(::chmod(pinPath.c_str(), 0644) == 0);
+    REQUIRE(afterRestart.Status(endpoint, error) == LLP::PeerPinStatus::Error);
+    REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Error);
+    LLP::PeerTLSPins missing(cleanup.path / "missing");
+    REQUIRE(missing.Status(endpoint, error) == LLP::PeerPinStatus::Error);
+}
+
+TEST_CASE("Legacy transport is forbidden after a pin or TLS failure", "[socket][tls][peer-pins]")
+{
+    using LLP::MayUseLegacyTransport;
+    using LLP::PeerPinStatus;
+    using LLP::PeerTLSFailure;
+    REQUIRE(MayUseLegacyTransport(PeerPinStatus::Unknown, PeerTLSFailure::EndpointUnavailable, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Pinned, PeerTLSFailure::EndpointUnavailable, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Error, PeerTLSFailure::EndpointUnavailable, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Unknown, PeerTLSFailure::HandshakeFailed, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Unknown, PeerTLSFailure::EndpointUnavailable, true));
+}
+
+TEST_CASE("Node TLS identity persists across context recreation", "[socket][tls][peer-pins]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    const std::string pattern = config::GetDataDir() + "peer-identity-test-XXXXXX";
+    std::vector<char> directory(pattern.begin(), pattern.end());
+    directory.push_back('\0');
+    REQUIRE(::mkdtemp(directory.data()) != nullptr);
+    struct Cleanup
+    {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            std::error_code error;
+            std::filesystem::remove(path / "identity.pem", error);
+            std::filesystem::remove(path, error);
+        }
+    } cleanup{directory.data()};
+    Context first(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    Context second(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    REQUIRE(first);
+    REQUIRE(second);
+    std::string error;
+    LLP::PeerTLSPins state(cleanup.path);
+    REQUIRE(state.InitializeIdentity(first.get(), error));
+    LLP::PeerTLSPins afterRestart(cleanup.path);
+    REQUIRE(afterRestart.InitializeIdentity(second.get(), error));
+    std::array<unsigned char, EVP_MAX_MD_SIZE> firstDigest{}, secondDigest{};
+    unsigned int firstSize = 0, secondSize = 0;
+    REQUIRE(X509_pubkey_digest(SSL_CTX_get0_certificate(first.get()), EVP_sha256(), firstDigest.data(), &firstSize) == 1);
+    REQUIRE(X509_pubkey_digest(SSL_CTX_get0_certificate(second.get()), EVP_sha256(), secondDigest.data(), &secondSize) == 1);
+    REQUIRE(firstSize == secondSize);
+    REQUIRE(CRYPTO_memcmp(firstDigest.data(), secondDigest.data(), firstSize) == 0);
+    REQUIRE(::chmod((cleanup.path / "identity.pem").c_str(), 0644) == 0);
+    REQUIRE_FALSE(afterRestart.InitializeIdentity(second.get(), error));
+    REQUIRE_FALSE(error.empty());
 }
 
 #ifdef __linux__

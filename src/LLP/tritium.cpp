@@ -3918,14 +3918,22 @@ namespace LLP
         if(!INCOMING.Complete())
         {
             /** Handle Reading Packet Length Header. **/
-            if(!INCOMING.Header() && Available() >= 8)
+            if(!INCOMING.Header())
             {
-                std::vector<uint8_t> BYTES(8, 0);
-                if(Read(BYTES, 8) == 8)
+                const int32_t nAvailable = Available();
+                if(nAvailable > 0)
                 {
-                    DataStream ssHeader(BYTES, SER_NETWORK, MIN_PROTO_VERSION);
-                    ssHeader >> INCOMING;
+                    std::vector<uint8_t> bytes(std::min<size_t>(nAvailable, 8 - vIncomingHeader.size()));
+                    const int32_t nRead = Read(bytes, bytes.size());
+                    if(nRead > 0)
+                        vIncomingHeader.insert(vIncomingHeader.end(), bytes.begin(), bytes.begin() + nRead);
+                }
 
+                if(vIncomingHeader.size() == 8)
+                {
+                    DataStream ssHeader(vIncomingHeader, SER_NETWORK, MIN_PROTO_VERSION);
+                    ssHeader >> INCOMING;
+                    vIncomingHeader.clear();
                     Event(EVENTS::HEADER);
                 }
             }

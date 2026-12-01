@@ -7,6 +7,13 @@ This section documents the stateless mining node's internal architecture, sessio
 
 Post-#690/#691 ledger/P2P recovery audits and chooser TIP lists live under **[audit/](audit/)**.
 
+**Experimental P2P TLS:** The draft peer identity and pin helper is not wired
+into peer connections. It does not enable encrypted node synchronization or
+enforce downgrade protection. First-contact pins establish continuity, not
+proof of an operator's identity; the initial connection can be intercepted.
+Live discovery, pin lifecycle and key rotation, Windows storage, transport
+integration, and end-to-end testing are still required before deployment.
+
 ---
 
 ## Pages in This Section
