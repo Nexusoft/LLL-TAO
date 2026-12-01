@@ -45,6 +45,7 @@ namespace LLP
     , nError             (0)
     , vBuffer            ( )
     , m_nFlushOffset     (0)
+    , m_nTLSRetrySize    (0)
     , nBufferSize        (0)
     , fBufferFull        (false)
     , nConsecutiveErrors (0)
@@ -69,6 +70,7 @@ namespace LLP
     , nError             (socket.nError.load())
     , vBuffer            (socket.vBuffer)
     , m_nFlushOffset     (socket.m_nFlushOffset)
+    , m_nTLSRetrySize    (socket.m_nTLSRetrySize)
     , nBufferSize        (socket.nBufferSize.load())
     , fBufferFull        (socket.fBufferFull.load())
     , nConsecutiveErrors (socket.nConsecutiveErrors.load())
@@ -95,7 +97,7 @@ namespace LLP
 
 
     /** The socket constructor. **/
-    Socket::Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL)
+    Socket::Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL, SSL_CTX* pContext)
     : pollfd             ( )
     , SOCKET_MUTEX       ( )
     , pSSL(nullptr)
@@ -105,6 +107,7 @@ namespace LLP
     , nError             (0)
     , vBuffer            ( )
     , m_nFlushOffset     (0)
+    , m_nTLSRetrySize    (0)
     , nBufferSize        (0)
     , fBufferFull        (false)
     , nConsecutiveErrors (0)
@@ -114,11 +117,29 @@ namespace LLP
         events = POLLIN;
 
         /* Determine if socket should use SSL. */
-        SetSSL(fSSL);
+        SetSSL(fSSL, pContext);
 
         /* TCP connection is ready. Do server side SSL. */
         if(fSSL)
         {
+            if(!pSSL)
+            {
+                nError.store(SOCKET_ERROR);
+                return;
+            }
+#ifdef WIN32
+            unsigned long nNonBlocking = 1;
+            if(ioctlsocket(fd, FIONBIO, &nNonBlocking) != 0)
+#else
+            const int nFlags = fcntl(fd, F_GETFL, 0);
+            if(nFlags < 0 || fcntl(fd, F_SETFL, nFlags | O_NONBLOCK) < 0)
+#endif
+            {
+                nError.store(SOCKET_ERROR);
+                SSL_free(pSSL);
+                pSSL = nullptr;
+                return;
+            }
             /* Set our initial SSL context's. */
             SSL_set_fd(pSSL, fd);
             SSL_set_accept_state(pSSL);
@@ -158,21 +179,14 @@ namespace LLP
                     /* We will get this signal if the SSL_accept is waiting for data to read. */
                     case SSL_ERROR_WANT_READ:
                     {
-                        nStatus = 0; // Wait for more activity
+                        fds[0].events = POLLIN;
                         break;
                     }
 
                     /* We will get this signal if the SSL_accept is waiting for data to write. */
                     case SSL_ERROR_WANT_WRITE:
                     {
-                        nStatus = 0; // Wait for more activity
-                        break;
-                    }
-
-                    /* We will get this signal if we succeeded. */
-                    case SSL_ERROR_NONE:
-                    {
-                        nStatus = 1; // success!
+                        fds[0].events = POLLOUT;
                         break;
                     }
 
@@ -204,16 +218,17 @@ namespace LLP
                 if(nStatus == 0)
                 {
 #ifdef WIN32
-                    nStatus = WSAPoll(&fds[0], 1, 100);
+                    const int32_t nPoll = WSAPoll(&fds[0], 1, 100);
 #else
-                    nStatus = poll(&fds[0], 1, 100);
+                    const int32_t nPoll = poll(&fds[0], 1, 100);
 #endif
 
                     /* Check poll for errors. */
-                    if(nStatus < 0)
+                    if(nPoll < 0 || (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
                     {
                         debug::log(3, FUNCTION, "SSL Handshake: poll failed for ", addrIn.ToString());
                         nError.store(SOCKET_ERROR);
+                        nStatus = -1;
                         break;
                     }
                 }
@@ -260,6 +275,7 @@ namespace LLP
     , nError             (0)
     , vBuffer            ( )
     , m_nFlushOffset     (0)
+    , m_nTLSRetrySize    (0)
     , nBufferSize        (0)
     , fBufferFull        (false)
     , nConsecutiveErrors (0)
@@ -932,6 +948,8 @@ namespace LLP
 
                 if(!Errors())
                 {
+                    if(pSSL)
+                        m_nTLSRetrySize = nBytes;
                     std::vector<uint8_t>& vTarget = vBuffer;
                     size_t& nTargetOffset = m_nFlushOffset;
 
@@ -1061,6 +1079,8 @@ namespace LLP
                 if(nUnsent > 0)
                 {
                     nBytes = std::min<uint32_t>(static_cast<uint32_t>(nUnsent), nMaxChunk);
+                    if(pSSL && m_nTLSRetrySize != 0)
+                        nBytes = static_cast<uint32_t>(m_nTLSRetrySize);
                 }
                 else
                 {
@@ -1086,7 +1106,11 @@ namespace LLP
                 if(nSent < 0)
                 {
                     if(pSSL)
+                    {
                         nError.store(SSL_get_error(pSSL, nSent));
+                        if(!Errors())
+                            m_nTLSRetrySize = nBytes;
+                    }
                     else
                         nError.store(WSAGetLastError());
 
@@ -1098,6 +1122,7 @@ namespace LLP
                 if(nSent == 0)
                     break;
 
+                m_nTLSRetrySize = 0;
                 /* Advance the offset without moving the remaining bytes. */
                 size_t& nTargetOffset = m_nFlushOffset;
                 nTargetOffset += static_cast<size_t>(nSent);
@@ -1228,11 +1253,13 @@ namespace LLP
     }
 
     /*  Creates or destroys the SSL object depending on the flag set. */
-    void Socket::SetSSL(bool fSSL)
+    void Socket::SetSSL(bool fSSL, SSL_CTX* pContext)
     {
         if(fSSL && pSSL == nullptr)
         {
-            pSSL = SSL_new(pSSL_CTX);
+            pSSL = SSL_new(pContext ? pContext : pSSL_CTX);
+            if(pSSL)
+                SSL_set_mode(pSSL, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         }
         else if(pSSL)
         {

@@ -83,6 +83,9 @@ namespace LLP
          *  Always satisfies: m_nFlushOffset <= vBuffer.size(). **/
         size_t m_nFlushOffset;
 
+        /* An SSL_write that returns WANT_* must be retried with the same length. */
+        size_t m_nTLSRetrySize;
+
         /** Keep track of total buffered bytes. */
         std::atomic<uint64_t> nBufferSize;
 
@@ -120,7 +123,8 @@ namespace LLP
 
 
         /** The socket constructor. **/
-        Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL = false);
+        Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL = false,
+               SSL_CTX* pContext = nullptr);
 
 
         /** Constructor for socket
@@ -295,7 +299,7 @@ namespace LLP
          *  @param[in] fSSL_ The flag to set SSL on or off.
          *
          **/
-         void SetSSL(bool fSSL);
+         void SetSSL(bool fSSL, SSL_CTX* pContext = nullptr);
 
 
          /** IsSSL

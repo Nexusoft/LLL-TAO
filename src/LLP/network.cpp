@@ -24,6 +24,7 @@ namespace LLP
 
     /* The global SSL Context for the LLP */
     SSL_CTX *pSSL_CTX = nullptr;
+    SSL_CTX *pMiningSSL_CTX = nullptr;
 
     /* Perform any necessary processing to initialize the underlying network
      * resources such as sockets, etc.
@@ -122,6 +123,45 @@ namespace LLP
         if(!cert.Verify(pSSL_CTX))
             return debug::error(FUNCTION, "Certificate Verify Failed for SSL Context");
 
+        if(config::GetBoolArg("-miningsslrequired", false) && !config::GetBoolArg("-miningssl", false))
+            return debug::error(FUNCTION, "-miningsslrequired requires -miningssl=1");
+
+        if(config::GetBoolArg("-miningssl", false))
+        {
+            const std::string strMiningCert = config::GetArg("-miningsslcertificate", "");
+            const std::string strMiningKey = config::GetArg("-miningsslcertificatekey", "");
+            const std::string strClientCA = config::GetArg("-miningsslclientca", "");
+            if(strMiningCert.empty() || strMiningKey.empty())
+                return debug::error(FUNCTION, "Mining TLS requires -miningsslcertificate and -miningsslcertificatekey");
+
+            pMiningSSL_CTX = SSL_CTX_new(TLS_server_method());
+            if(!pMiningSSL_CTX)
+                return debug::error(FUNCTION, "Could not create mining TLS context");
+
+            if(SSL_CTX_set_min_proto_version(pMiningSSL_CTX, TLS1_2_VERSION) != 1
+                || SSL_CTX_use_certificate_chain_file(pMiningSSL_CTX, strMiningCert.c_str()) != 1
+                || SSL_CTX_use_PrivateKey_file(pMiningSSL_CTX, strMiningKey.c_str(), SSL_FILETYPE_PEM) != 1
+                || SSL_CTX_check_private_key(pMiningSSL_CTX) != 1)
+            {
+                SSL_CTX_free(pMiningSSL_CTX);
+                pMiningSSL_CTX = nullptr;
+                return debug::error(FUNCTION, "Invalid mining TLS certificate or private key");
+            }
+
+            if(!strClientCA.empty())
+            {
+                if(SSL_CTX_load_verify_locations(pMiningSSL_CTX, strClientCA.c_str(), nullptr) != 1)
+                {
+                    SSL_CTX_free(pMiningSSL_CTX);
+                    pMiningSSL_CTX = nullptr;
+                    return debug::error(FUNCTION, "Could not load mining TLS client CA");
+                }
+                SSL_CTX_set_verify(pMiningSSL_CTX, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+            }
+            else
+                SSL_CTX_set_verify(pMiningSSL_CTX, SSL_VERIFY_NONE, nullptr);
+        }
+
         /* Debug logging. */
         debug::log(3, FUNCTION, "SSL context and certificate creation complete.");
         debug::log(2, FUNCTION, "Network resource initialization complete");
@@ -148,6 +188,9 @@ namespace LLP
 
         /* Free the SSL context. */
         SSL_CTX_free(pSSL_CTX);
+        SSL_CTX_free(pMiningSSL_CTX);
+        pSSL_CTX = nullptr;
+        pMiningSSL_CTX = nullptr;
 
         return true;
     }

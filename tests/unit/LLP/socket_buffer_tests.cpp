@@ -14,10 +14,14 @@ ________________________________________________________________________________
 #include <unit/catch2/catch.hpp>
 
 #include <LLP/templates/socket.h>
+#include <LLC/include/x509_cert.h>
 
 #include <Util/include/args.h>
 #include <Util/include/runtime.h>
 
+#include <openssl/ssl.h>
+#include <future>
+#include <memory>
 #include <vector>
 #include <cstdint>
 #include <cstring>
@@ -60,6 +64,39 @@ namespace
 
 
 #ifndef WIN32  /* socketpair tests require POSIX */
+
+TEST_CASE("TLS accept waits for a complete handshake", "[socket][tls]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    auto accepted = std::async(std::launch::async, [&] {
+        LLP::Socket sock(fds[1], LLP::BaseAddress(), true, server.get());
+        const bool ok = sock.IsSSL() && !sock.Errors();
+        sock.Close();
+        return ok;
+    });
+
+    REQUIRE(accepted.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+    const int result = SSL_connect(ssl.get());
+    const bool success = accepted.get();
+    close(fds[0]);
+    REQUIRE(result == 1);
+    REQUIRE(success);
+}
 
 /*  Helper: create a connected socketpair and wrap the write-end in a TestSocket.
  *
