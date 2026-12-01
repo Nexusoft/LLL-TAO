@@ -25,6 +25,7 @@ integration, and end-to-end testing are still required before deployment.
 | Document | Purpose |
 |---|---|
 | **[Audit pack (TIP list)](audit/README.md)** | Post-#690/#691 NODE audit, recces, foot-guns, upstream checklist |
+| **[P2P TLS Integration Plan](p2p-tls-integration-plan.md)** | Draft discovery, pin enforcement, downgrade policy, and acceptance gates |
 | **[Session Container Architecture](session-container-architecture.md)** | Per-miner authoritative container model, indexing, and ownership rules |
 | **[Recovery Merge Model](recovery-merge-model.md)** | How the node recovers, validates, and merges session state after reconnects |
 | **[Roadmap & Upgrade Path](roadmap-upgrade-path.md)** | Remaining refactor items and their priority ordering |
