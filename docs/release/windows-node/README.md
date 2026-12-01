@@ -16,7 +16,16 @@ configuration, and dependency DLLs when the build is dynamically linked.
 
    This usually maps to
    `C:\Users\YourUsername\AppData\Roaming\Nexus\nexus.conf`.
-3. Edit the placeholder RPC/API credentials and any autologin settings.
+3. Replace the placeholder RPC/API credentials and choose a wallet-session setup:
+   - For unattended mining, uncomment `autologin=1`, `username`, `password`, and
+     `pin` in `nexus.conf` and fill in an existing sigchain's credentials. After
+     starting the node, wait for synchronization and autologin to finish.
+   - To avoid storing sigchain credentials in the config, leave autologin disabled
+     and, after starting and synchronizing the node, log in through the API and
+     unlock the default session for mining.
+
+   Complete one of these options before starting the miner. Falcon miner
+   authentication does not replace the node's wallet-signing session.
 4. Start the node:
 
    ```powershell
