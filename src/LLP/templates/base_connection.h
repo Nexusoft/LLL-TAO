@@ -20,6 +20,7 @@ ________________________________________________________________________________
 #include <LLP/include/version.h>
 
 #include <Util/include/args.h>
+#include <Util/include/debug.h>
 #include <Util/include/mutex.h>
 #include <Util/templates/datastream.h>
 
@@ -61,6 +62,11 @@ namespace LLP
 
         bool ReadFrameField(std::vector<uint8_t>& vField, const size_t nLength, int32_t& nAvailable)
         {
+            if(vField.size() > nLength)
+                return debug::error(FUNCTION, "frame field exceeds expected length");
+            if(vField.size() == nLength)
+                return true;
+
             if(IsSSL())
                 nAvailable = std::max<int32_t>(nAvailable, 1);
             if(nAvailable <= 0)

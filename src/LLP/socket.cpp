@@ -34,6 +34,57 @@ ________________________________________________________________________________
 
 namespace LLP
 {
+    namespace
+    {
+        std::string SocketErrorMessage(const int32_t nCode)
+        {
+        #ifdef WIN32
+            char szMessage[1024] = {};
+            const DWORD nLength = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                nullptr, static_cast<DWORD>(nCode), 0, szMessage, sizeof(szMessage), nullptr);
+            if(nLength == 0)
+                return "unknown Winsock error";
+            std::string strMessage(szMessage, nLength);
+            while(!strMessage.empty() && (strMessage.back() == '\r' || strMessage.back() == '\n'))
+                strMessage.pop_back();
+            return strMessage;
+        #else
+            return strerror(nCode);
+        #endif
+        }
+
+        void ClearTLSErrorState()
+        {
+            ERR_clear_error();
+        #ifdef WIN32
+            WSASetLastError(0);
+        #else
+            errno = 0;
+        #endif
+        }
+
+        void LogTLSFailure(const char* operation, const BaseAddress& address,
+                           const int32_t nSSLError, const int32_t nSocketError)
+        {
+            std::string strDetail;
+            if(nSSLError == SSL_ERROR_SYSCALL)
+            {
+                strDetail = debug::safe_printstr(" (socket error ", nSocketError, ": ",
+                    nSocketError ? SocketErrorMessage(nSocketError) : "none", ")");
+            }
+
+            unsigned long nOpenSSLError = 0;
+            while((nOpenSSLError = ERR_get_error()) != 0)
+            {
+                char szError[256];
+                ERR_error_string_n(nOpenSSLError, szError, sizeof(szError));
+                strDetail += debug::safe_printstr(" [", szError, "]");
+            }
+
+            debug::log(3, operation, " failed ", address.ToString(),
+                       " (SSL error ", nSSLError, ")", strDetail);
+        }
+    }
 
     /* The default constructor. */
     Socket::Socket()
@@ -166,7 +217,9 @@ namespace LLP
             for(uint32_t nSeconds = 0; nSeconds < 50 && !config::fShutdown.load() && nStatus == 0; ++nSeconds)
             {
                 /* Attempt to accept incoming SSL. */
+                ClearTLSErrorState();
                 const int32_t nAccept = SSL_accept(pSSL);
+                const int32_t nSocketError = WSAGetLastError();
 
                 /* Check for successful accept */
                 if(nAccept == 1)
@@ -196,26 +249,12 @@ namespace LLP
                         break;
                     }
 
-                    /* We will get this signal if peer has notified us that it is shutting down via the SSL "close_notify" */
-                    case SSL_ERROR_ZERO_RETURN:
-                    case SSL_ERROR_SYSCALL:
-                    {
-                        /* Set our internal error handle. */
-                        nError.store(nErrors); //(ERR_get_error());
-                        nStatus = -1;
-
-                        debug::log(3, FUNCTION, "SSL Handshake: Peer Closed Connection");
-                        break;
-                    }
-
-                    /* We want to treat the rest of error messages as hard-stops. */
+                    /* All other errors terminate the handshake. */
                     default:
                     {
-                        /* Some other error so break out */
-                        nError.store(nErrors); //(ERR_get_error());
+                        nError.store(nErrors);
                         nStatus = -1;
-
-                        debug::log(3, FUNCTION, "SSL Handshake: Unknown Error Occurred");
+                        LogTLSFailure("SSL_accept", addrIn, nErrors, nSocketError);
                         break;
                     }
                 }
@@ -528,7 +567,9 @@ namespace LLP
             for(uint32_t nSeconds = 0; nSeconds < 50 && !config::fShutdown.load() && nStatus == 0; ++nSeconds)
             {
                 /* Attempt the outgoing SSL handshake. */
+                ClearTLSErrorState();
                 const int32_t nConnect = SSL_connect(pSSL);
+                const int32_t nSocketError = WSAGetLastError();
 
                 /* Check for a completed handshake. */
                 if(nConnect == 1)
@@ -557,26 +598,11 @@ namespace LLP
                         break;
                     }
 
-                    /* We will get this signal if peer has notified us that it is shutting down via the SSL "close_notify" */
-                    case SSL_ERROR_ZERO_RETURN:
-                    case SSL_ERROR_SYSCALL:
-                    {
-                        /* Set our internal error handle. */
-                        nError.store(nErrors); //(ERR_get_error());
-                        nStatus = -1;
-
-                        debug::log(3, FUNCTION, "SSL Handshake: Peer Closed Connection");
-                        break;
-                    }
-
-                    /* We want to treat the rest of error messages as hard-stops. */
                     default:
                     {
-                        /* Some other error so break out */
-                        nError.store(nErrors); //(ERR_get_error());
+                        nError.store(nErrors);
                         nStatus = -1;
-
-                        debug::log(3, FUNCTION, "SSL Handshake: Unknown Error Occurred");
+                        LogTLSFailure("SSL_connect", addrDest, nErrors, nSocketError);
                         break;
                     }
                 }
@@ -671,17 +697,19 @@ namespace LLP
                 vTLSReadBuffer.resize(16384);
 
             /* Keep this buffer and length unchanged across SSL_read retries. */
-            ERR_clear_error();
+            ClearTLSErrorState();
             const int32_t nRead = SSL_read(pSSL, vTLSReadBuffer.data(),
                                            static_cast<int>(vTLSReadBuffer.size()));
+            const int32_t nSocketError = WSAGetLastError();
             if(nRead <= 0)
             {
                 const int32_t nSSLError = SSL_get_error(pSSL, nRead);
                 fTLSReadWantsWrite.store(nSSLError == SSL_ERROR_WANT_WRITE);
                 if(nSSLError != SSL_ERROR_WANT_READ && nSSLError != SSL_ERROR_WANT_WRITE)
                 {
-                    nError.store(nSSLError == SSL_ERROR_NONE ? SSL_ERROR_SSL : nSSLError);
-                    debug::log(3, FUNCTION, "SSL_read failed ", addr.ToString(), " (SSL error ", nError, ")");
+                    const int32_t nFailure = nSSLError == SSL_ERROR_NONE ? SSL_ERROR_SSL : nSSLError;
+                    nError.store(nFailure);
+                    LogTLSFailure("SSL_read", addr, nFailure, nSocketError);
                 }
                 return nRead;
             }
@@ -761,10 +789,12 @@ namespace LLP
             nRead = static_cast<int32_t>(recv(fd, (int8_t*)&vData[0], nBytes, MSG_DONTWAIT));
         #endif
 
-        if (nRead <= 0)
+        if(nRead < 0)
         {
-            nError = WSAGetLastError();
-            debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (", nError, " ", strerror(nError), ")");
+            const int32_t nSocketError = WSAGetLastError();
+            nError.store(nSocketError);
+            debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (",
+                       nSocketError, " ", SocketErrorMessage(nSocketError), ")");
         }
         else if(nRead > 0)
             nLastRecv = runtime::timestamp(true);
@@ -792,10 +822,12 @@ namespace LLP
             nRead = static_cast<int32_t>(recv(fd, (int8_t*)&vData[0], nBytes, MSG_DONTWAIT));
         #endif
 
-        if (nRead <= 0)
+        if(nRead < 0)
         {
-            nError = WSAGetLastError();
-            debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (", nError, " ", strerror(nError), ")");
+            const int32_t nSocketError = WSAGetLastError();
+            nError.store(nSocketError);
+            debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (",
+                       nSocketError, " ", SocketErrorMessage(nSocketError), ")");
         }
         else if(nRead > 0)
             nLastRecv = runtime::timestamp(true);
@@ -869,7 +901,10 @@ namespace LLP
 
             /* No outstanding data — attempt a direct non-blocking send. */
             if(pSSL)
+            {
+                ClearTLSErrorState();
                 nSent = static_cast<int32_t>(SSL_write(pSSL, (int8_t*)&vData[0], nBytes));
+            }
             else
             {
             #ifdef WIN32
@@ -883,10 +918,16 @@ namespace LLP
              * (EWOULDBLOCK / WANT_WRITE), preserve the full payload in the
              * overflow buffer so the write-service path can retry it later
              * instead of dropping the packet. */
-            if(nSent < 0)
+            if(nSent < 0 || (pSSL && nSent == 0))
             {
                 if(pSSL)
-                    nError = SSL_get_error(pSSL, nSent);
+                {
+                    const int32_t nSocketError = WSAGetLastError();
+                    const int32_t nSSLError = SSL_get_error(pSSL, nSent);
+                    nError.store(nSSLError);
+                    if(nSSLError != SSL_ERROR_WANT_READ && nSSLError != SSL_ERROR_WANT_WRITE)
+                        LogTLSFailure("SSL_write", addr, nSSLError, nSocketError);
+                }
                 else
                     nError = WSAGetLastError();
 
@@ -1036,7 +1077,10 @@ namespace LLP
                 const size_t nOffset = m_nFlushOffset;
 
                 if(pSSL)
+                {
+                    ClearTLSErrorState();
                     nSent = static_cast<int32_t>(SSL_write(pSSL, (int8_t *)&vTarget[nOffset], nBytes));
+                }
                 else
                 {
                 #ifdef WIN32
@@ -1047,11 +1091,15 @@ namespace LLP
                 }
                 /* Keep the send and offset update in the same critical section
                  * so concurrent flushers cannot send the same bytes twice. */
-                if(nSent < 0)
+                if(nSent < 0 || (pSSL && nSent == 0))
                 {
                     if(pSSL)
                     {
-                        nError.store(SSL_get_error(pSSL, nSent));
+                        const int32_t nSocketError = WSAGetLastError();
+                        const int32_t nSSLError = SSL_get_error(pSSL, nSent);
+                        nError.store(nSSLError);
+                        if(nSSLError != SSL_ERROR_WANT_READ && nSSLError != SSL_ERROR_WANT_WRITE)
+                            LogTLSFailure("SSL_write", addr, nSSLError, nSocketError);
                         if(!Errors())
                             m_nTLSRetrySize = nBytes;
                     }
@@ -1180,7 +1228,13 @@ namespace LLP
             }
         }
 
+    #ifdef WIN32
+        thread_local std::string strSocketError;
+        strSocketError = SocketErrorMessage(error_code());
+        return strSocketError.c_str();
+    #else
         return strerror(error_code());
+    #endif
     }
 
 
