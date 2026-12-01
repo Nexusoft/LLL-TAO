@@ -14,6 +14,12 @@ ________________________________________________________________________________
 #include <unit/catch2/catch.hpp>
 
 #include <LLP/templates/socket.h>
+#include <LLP/templates/connection.h>
+#include <LLP/templates/stateless_connection.h>
+#include <LLP/templates/data.h>
+#include <LLP/types/miner.h>
+#include <LLP/types/stateless_miner_connection.h>
+#include <LLP/include/mining_tls.h>
 #include <LLC/include/x509_cert.h>
 
 #include <Util/include/args.h>
@@ -64,6 +70,231 @@ namespace
 
 
 #ifndef WIN32  /* socketpair tests require POSIX */
+
+namespace
+{
+    template <class ConnectionType>
+    class TestFrameConnection : public ConnectionType
+    {
+    public:
+        explicit TestFrameConnection(const LLP::Socket& socket)
+        : ConnectionType(socket, nullptr) {}
+
+    protected:
+        void Event(uint8_t, uint32_t) override {}
+        bool ProcessPacket() override { return true; }
+    };
+
+    template <class ConnectionType>
+    void CheckTLSFrames(const std::vector<uint8_t>& frame,
+                        int version = TLS1_3_VERSION, bool aesOnly = false)
+    {
+        using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+        using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+        Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+        Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+        REQUIRE(server);
+        REQUIRE(client);
+        LLC::X509Cert certificate;
+        REQUIRE(certificate.GenerateRSA("localhost"));
+        REQUIRE(certificate.Init_SSL(server.get()));
+        REQUIRE(LLP::ConfigureMiningTLSCiphers(server.get()));
+        REQUIRE(SSL_CTX_set_min_proto_version(client.get(), version) == 1);
+        REQUIRE(SSL_CTX_set_max_proto_version(client.get(), version) == 1);
+        REQUIRE(SSL_CTX_set_ciphersuites(client.get(), aesOnly
+            ? "TLS_AES_128_GCM_SHA256"
+            : "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") == 1);
+        REQUIRE(SSL_CTX_set_cipher_list(client.get(), aesOnly
+            ? "ECDHE-RSA-AES128-GCM-SHA256"
+            : "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305") == 1);
+        SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+
+        int fds[2] = {-1, -1};
+        REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        Client ssl(SSL_new(client.get()), SSL_free);
+        REQUIRE(ssl);
+        REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+        auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+        LLP::Socket accepted(fds[1], LLP::BaseAddress(), true, server.get());
+        REQUIRE(handshake.get() == 1);
+        REQUIRE(accepted.IsSSL());
+        const char* expected = version == TLS1_3_VERSION
+            ? (aesOnly ? "TLS_AES_128_GCM_SHA256" : "TLS_CHACHA20_POLY1305_SHA256")
+            : (aesOnly ? "ECDHE-RSA-AES128-GCM-SHA256" : "ECDHE-RSA-CHACHA20-POLY1305");
+        REQUIRE(std::string(SSL_get_cipher_name(ssl.get())) == expected);
+
+        REQUIRE(SSL_write(ssl.get(), frame.data(), static_cast<int>(frame.size()))
+            == static_cast<int>(frame.size()));
+        TestFrameConnection<ConnectionType> connection(accepted);
+        connection.ReadPacket();
+        REQUIRE(connection.PacketComplete());
+        connection.ResetPacket();
+        for(size_t i = 0; i < frame.size(); ++i)
+        {
+            REQUIRE(SSL_write(ssl.get(), &frame[i], 1) == 1);
+            connection.ReadPacket();
+            REQUIRE_FALSE(connection.Errors());
+            REQUIRE(connection.PacketComplete() == (i + 1 == frame.size()));
+            if(i + 1 != frame.size())
+                REQUIRE(connection.HasPartialPacket());
+        }
+
+        connection.ResetPacket();
+        std::vector<uint8_t> batch(frame);
+        batch.insert(batch.end(), frame.begin(), frame.end());
+        REQUIRE(SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size()))
+            == static_cast<int>(batch.size()));
+        connection.ReadPacket();
+        REQUIRE(connection.PacketComplete());
+        REQUIRE(connection.TLSBuffered());
+        pollfd poller{fds[1], POLLIN, 0};
+        REQUIRE(poll(&poller, 1, 0) == 0);
+        connection.ResetPacket();
+        connection.ReadPacket();
+        REQUIRE(connection.PacketComplete());
+        connection.ResetPacket();
+
+        BIO* encrypted = BIO_new(BIO_s_mem());
+        REQUIRE(encrypted != nullptr);
+        SSL_set0_wbio(ssl.get(), encrypted);
+        REQUIRE(SSL_write(ssl.get(), frame.data(), static_cast<int>(frame.size()))
+            == static_cast<int>(frame.size()));
+        std::vector<uint8_t> record(BIO_ctrl_pending(encrypted));
+        REQUIRE(record.size() > 2);
+        REQUIRE(BIO_read(encrypted, record.data(), static_cast<int>(record.size()))
+            == static_cast<int>(record.size()));
+        const size_t split = record.size() / 2;
+        REQUIRE(send(fds[0], record.data(), split, 0) == static_cast<ssize_t>(split));
+        connection.ReadPacket();
+        REQUIRE_FALSE(connection.PacketComplete());
+        REQUIRE(send(fds[0], record.data() + split, record.size() - split, 0)
+            == static_cast<ssize_t>(record.size() - split));
+        connection.ReadPacket();
+        REQUIRE(connection.PacketComplete());
+        connection.ResetPacket();
+        BIO* socketBIO = BIO_new_socket(fds[0], BIO_NOCLOSE);
+        REQUIRE(socketBIO != nullptr);
+        SSL_set0_wbio(ssl.get(), socketBIO);
+
+        REQUIRE(SSL_shutdown(ssl.get()) >= 0);
+        connection.ReadPacket();
+        REQUIRE(connection.Errors());
+        connection.Close();
+        close(fds[0]);
+    }
+}
+
+TEST_CASE("TLS frame fields survive record fragmentation and coalescing", "[socket][tls][framing]")
+{
+    SECTION("legacy lane")
+    {
+        CheckTLSFrames<LLP::Connection>({253, 0, 0, 0, 0});
+    }
+    SECTION("stateless lane")
+    {
+        CheckTLSFrames<LLP::StatelessConnection>({0xd0, 253, 0, 0, 0, 0});
+    }
+    SECTION("legacy payload")
+    {
+        CheckTLSFrames<LLP::Connection>({1, 0, 0, 0, 2, 0x11, 0x22});
+    }
+    SECTION("stateless payload")
+    {
+        CheckTLSFrames<LLP::StatelessConnection>({0xd0, 1, 0, 0, 0, 2, 0x11, 0x22});
+    }
+}
+
+TEST_CASE("Plaintext stateless header fragments remain intact", "[socket][framing]")
+{
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345));
+    TestFrameConnection<LLP::StatelessConnection> connection(accepted);
+    const std::vector<uint8_t> frame{0xd0, 1, 0, 0, 0, 2, 0x11, 0x22};
+    for(size_t i = 0; i < frame.size(); ++i)
+    {
+        REQUIRE(send(fds[0], &frame[i], 1, 0) == 1);
+        connection.ReadPacket();
+        REQUIRE(connection.PacketComplete() == (i + 1 == frame.size()));
+    }
+    REQUIRE(connection.INCOMING.DATA == std::vector<uint8_t>{0x11, 0x22});
+    connection.Close();
+    close(fds[0]);
+}
+
+TEST_CASE("Mining TLS supports ChaCha preference and AES fallback", "[socket][tls][cipher]")
+{
+    SECTION("TLS 1.2 ChaCha") {
+        CheckTLSFrames<LLP::Connection>({253, 0, 0, 0, 0}, TLS1_2_VERSION);
+    }
+    SECTION("TLS 1.2 AES") {
+        CheckTLSFrames<LLP::Connection>({253, 0, 0, 0, 0}, TLS1_2_VERSION, true);
+    }
+    SECTION("TLS 1.3 AES") {
+        CheckTLSFrames<LLP::Connection>({253, 0, 0, 0, 0}, TLS1_3_VERSION, true);
+    }
+}
+
+#ifdef __linux__
+namespace
+{
+    template <class MinerType>
+    void CheckTLSMiningEpoll(const std::vector<uint8_t>& frame)
+    {
+        using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+        using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+        Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+        Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+        REQUIRE(server);
+        REQUIRE(client);
+        LLC::X509Cert certificate;
+        REQUIRE(certificate.GenerateRSA("localhost"));
+        REQUIRE(certificate.Init_SSL(server.get()));
+        SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+        int fds[2] = {-1, -1};
+        REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        Client ssl(SSL_new(client.get()), SSL_free);
+        REQUIRE(ssl);
+        REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+        auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+        LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345), true, server.get());
+        REQUIRE(handshake.get() == 1);
+        REQUIRE(accepted.IsSSL());
+
+        constexpr unsigned nFrames = 32;
+        std::vector<uint8_t> batch;
+        for(unsigned i = 0; i < nFrames; ++i)
+            batch.insert(batch.end(), frame.begin(), frame.end());
+
+        const auto nBefore = MinerType::REQUESTS.load();
+        {
+            LLP::DataThread<MinerType> dataThread(999, false, 0, 0, 60, true);
+            REQUIRE(dataThread.m_nEpollFd >= 0);
+            dataThread.AddConnection(accepted, nullptr);
+            REQUIRE(SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size()))
+                == static_cast<int>(batch.size()));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while(MinerType::REQUESTS.load() < nBefore + nFrames
+                  && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            REQUIRE(MinerType::REQUESTS.load() == nBefore + nFrames);
+        }
+        close(fds[0]);
+    }
+}
+
+TEST_CASE("Mining epoll drains multiple frames from a TLS record", "[socket][tls][epoll]")
+{
+    SECTION("legacy lane")
+    {
+        CheckTLSMiningEpoll<LLP::Miner>({253, 0, 0, 0, 0});
+    }
+    SECTION("stateless lane")
+    {
+        CheckTLSMiningEpoll<LLP::StatelessMinerConnection>({0xd0, 253, 0, 0, 0, 0});
+    }
+}
+#endif
 
 TEST_CASE("TLS accept waits for a complete handshake", "[socket][tls]")
 {

@@ -63,6 +63,13 @@ namespace LLP
         /** Keep track of last time data was received. **/
         std::atomic<uint64_t> nLastRecv;
 
+        /** Total plaintext bytes read, used to detect TLS receive progress. **/
+        std::atomic<uint64_t> nReceivedBytes{0};
+        std::atomic<bool> fTLSReadWantsWrite{false};
+        std::vector<uint8_t> vTLSReadBuffer;
+        size_t nTLSReadOffset{0};
+        size_t nTLSReadSize{0};
+
 
         /** The error codes for socket. **/
         std::atomic<int32_t> nError;
@@ -175,6 +182,12 @@ namespace LLP
          *
          **/
         int32_t Available() const;
+
+        /** OpenSSL may retain complete or partial records after the fd drains. **/
+        bool TLSBuffered() const;
+
+        uint64_t ReceivedBytes() const { return nReceivedBytes.load(); }
+        bool TLSReadWantsWrite() const { return fTLSReadWantsWrite.load(); }
 
 
         /** Close
@@ -311,6 +324,8 @@ namespace LLP
 
 
     private:
+
+        int32_t ReadTLS(void* pData, size_t nBytes);
 
         /** error_code
          *

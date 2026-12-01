@@ -420,9 +420,9 @@ miningtimespan=60     # Time window (seconds)
 
 ### SSL/TLS Encryption
 
-> **Work in progress:** Mining TLS is not ready for deployment. TLS record
-> fragmentation and buffered packets in the mining event loop still need
-> end-to-end testing and fixes. Use a trusted encrypted tunnel meanwhile.
+> **Work in progress:** Mining TLS is not ready for deployment. Receive-stream
+> repairs still need end-to-end validation, and TLS write backpressure and
+> long-running mining remain unverified. Use a trusted encrypted tunnel meanwhile.
 
 The experimental mining listener uses a separate TLS context:
 
@@ -441,6 +441,10 @@ its configured CA bundle. Both certificate and key are required; the shared
 API/P2P SSL context and its ephemeral certificate are not used for mining.
 The default TLS listener ports are 9325 (stateless) and 8325 (legacy).
 `miningsslrequired=1` suppresses the plaintext mining listeners.
+The experimental mining listener prefers ChaCha20-Poly1305, with AES-GCM
+fallback for compatible TLS 1.2 and 1.3 peers.
+This draft requires OpenSSL 1.1.1 or later; the Arch-specific OpenSSL 1.0
+linker configuration in `makefile.cli` is not compatible.
 
 ### Key Whitelisting
 

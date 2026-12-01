@@ -24,6 +24,7 @@ ________________________________________________________________________________
 #include <Util/templates/datastream.h>
 
 #include <vector>
+#include <algorithm>
 #include <queue>
 #include <condition_variable>
 #include <functional>
@@ -54,6 +55,26 @@ namespace LLP
         typedef PacketType packet_t;
 
     protected:
+
+        std::vector<uint8_t> vFrameHeader;
+        std::vector<uint8_t> vFrameLength;
+
+        bool ReadFrameField(std::vector<uint8_t>& vField, const size_t nLength, int32_t& nAvailable)
+        {
+            if(IsSSL())
+                nAvailable = std::max<int32_t>(nAvailable, 1);
+            if(nAvailable <= 0)
+                return false;
+
+            std::vector<uint8_t> vRead(std::min<size_t>(nAvailable, nLength - vField.size()));
+            const int32_t nRead = Read(vRead, vRead.size());
+            if(nRead > 0)
+            {
+                vField.insert(vField.end(), vRead.begin(), vRead.begin() + nRead);
+                nAvailable -= nRead;
+            }
+            return vField.size() == nLength;
+        }
 
         /** Event
          *
@@ -170,6 +191,12 @@ namespace LLP
 
         /** Incoming Packet Being Built. **/
         PacketType     INCOMING;
+
+        bool HasPartialPacket() const
+        {
+            return !vFrameHeader.empty() || !vFrameLength.empty()
+                || (!INCOMING.IsNull() && !INCOMING.Complete());
+        }
 
 
         /** DDOS Score for Connection. **/
@@ -327,7 +354,7 @@ namespace LLP
          **/
         bool NeedsWriteService() const
         {
-            return HasQueuedPackets() || Buffered() > 0;
+            return HasQueuedPackets() || Buffered() > 0 || TLSReadWantsWrite();
         }
 
 

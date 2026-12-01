@@ -14,6 +14,7 @@ ________________________________________________________________________________
 #include <LLC/include/x509_cert.h>
 
 #include <LLP/include/network.h>
+#include <LLP/include/mining_tls.h>
 
 #include <Util/include/debug.h>
 
@@ -139,13 +140,14 @@ namespace LLP
                 return debug::error(FUNCTION, "Could not create mining TLS context");
 
             if(SSL_CTX_set_min_proto_version(pMiningSSL_CTX, TLS1_2_VERSION) != 1
+                || !ConfigureMiningTLSCiphers(pMiningSSL_CTX)
                 || SSL_CTX_use_certificate_chain_file(pMiningSSL_CTX, strMiningCert.c_str()) != 1
                 || SSL_CTX_use_PrivateKey_file(pMiningSSL_CTX, strMiningKey.c_str(), SSL_FILETYPE_PEM) != 1
                 || SSL_CTX_check_private_key(pMiningSSL_CTX) != 1)
             {
                 SSL_CTX_free(pMiningSSL_CTX);
                 pMiningSSL_CTX = nullptr;
-                return debug::error(FUNCTION, "Invalid mining TLS certificate or private key");
+                return debug::error(FUNCTION, "Invalid mining TLS configuration, certificate or private key");
             }
 
             if(!strClientCA.empty())

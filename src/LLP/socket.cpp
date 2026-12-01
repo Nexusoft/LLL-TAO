@@ -13,6 +13,7 @@ ________________________________________________________________________________
 
 #include <string>
 #include <vector>
+#include <cstring>
 #include <stdio.h>
 
 #include <LLP/include/network.h>
@@ -67,6 +68,11 @@ namespace LLP
     , ADDRESS_MUTEX      ( )
     , nLastSend          (socket.nLastSend.load())
     , nLastRecv          (socket.nLastRecv.load())
+    , nReceivedBytes     (socket.nReceivedBytes.load())
+    , fTLSReadWantsWrite (socket.fTLSReadWantsWrite.load())
+    , vTLSReadBuffer     (socket.vTLSReadBuffer)
+    , nTLSReadOffset     (socket.nTLSReadOffset)
+    , nTLSReadSize       (socket.nTLSReadSize)
     , nError             (socket.nError.load())
     , vBuffer            (socket.vBuffer)
     , m_nFlushOffset     (socket.m_nFlushOffset)
@@ -89,8 +95,8 @@ namespace LLP
                 SSL_up_ref(pSSL);
             #endif
 
-            /* Set the socket file descriptor on the SSL object to this socket */
-            SSL_set_fd(pSSL, fd);
+            /* The shared SSL object already owns a BIO for this descriptor.
+             * Replacing it here can discard data buffered during the handshake. */
         }
 
     }
@@ -638,9 +644,59 @@ namespace LLP
 
         /* If using SSL we must also include any bytes in the pending buffer that were not read in the last call to SSL_read . */
         if(pSSL)
+        {
+            nAvailable += nTLSReadSize - nTLSReadOffset;
             nAvailable += SSL_pending(pSSL);
+            if(nAvailable == 0 && (SSL_has_pending(pSSL) || fTLSReadWantsWrite.load()))
+                nAvailable = 1;
+        }
 
         return nAvailable;
+    }
+
+    bool Socket::TLSBuffered() const
+    {
+        RECURSIVE(SOCKET_MUTEX);
+        return pSSL && (nTLSReadOffset < nTLSReadSize || SSL_has_pending(pSSL));
+    }
+
+    int32_t Socket::ReadTLS(void* pData, size_t nBytes)
+    {
+        if(nBytes == 0)
+            return 0;
+
+        if(nTLSReadOffset == nTLSReadSize)
+        {
+            if(vTLSReadBuffer.empty())
+                vTLSReadBuffer.resize(16384);
+
+            /* Keep this buffer and length unchanged across SSL_read retries. */
+            ERR_clear_error();
+            const int32_t nRead = SSL_read(pSSL, vTLSReadBuffer.data(),
+                                           static_cast<int>(vTLSReadBuffer.size()));
+            if(nRead <= 0)
+            {
+                const int32_t nSSLError = SSL_get_error(pSSL, nRead);
+                fTLSReadWantsWrite.store(nSSLError == SSL_ERROR_WANT_WRITE);
+                if(nSSLError != SSL_ERROR_WANT_READ && nSSLError != SSL_ERROR_WANT_WRITE)
+                {
+                    nError.store(nSSLError == SSL_ERROR_NONE ? SSL_ERROR_SSL : nSSLError);
+                    debug::log(3, FUNCTION, "SSL_read failed ", addr.ToString(), " (SSL error ", nError, ")");
+                }
+                return nRead;
+            }
+
+            fTLSReadWantsWrite.store(false);
+            nTLSReadOffset = 0;
+            nTLSReadSize = static_cast<size_t>(nRead);
+        }
+
+        const size_t nCopy = std::min(nBytes, nTLSReadSize - nTLSReadOffset);
+        std::memcpy(pData, vTLSReadBuffer.data() + nTLSReadOffset, nCopy);
+        nTLSReadOffset += nCopy;
+        nReceivedBytes.fetch_add(nCopy);
+        nLastRecv = runtime::timestamp(true);
+        return static_cast<int32_t>(nCopy);
     }
 
 
@@ -680,6 +736,9 @@ namespace LLP
         }
 
         fd = INVALID_SOCKET;
+        nTLSReadOffset = 0;
+        nTLSReadSize = 0;
+        fTLSReadWantsWrite.store(false);
     }
 
 
@@ -691,78 +750,21 @@ namespace LLP
         /* Reset the error status */
         nError.store(0);
 
+        if(pSSL)
+            return ReadTLS(vData.data(), nBytes);
+
         int32_t nRead = 0;
 
-        if(pSSL)
-            nRead = SSL_read(pSSL, (int8_t*)&vData[0], nBytes);
-        else
-        {
         #ifdef WIN32
             nRead = static_cast<int32_t>(recv(fd, (char*)&vData[0], nBytes, MSG_DONTWAIT));
         #else
             nRead = static_cast<int32_t>(recv(fd, (int8_t*)&vData[0], nBytes, MSG_DONTWAIT));
         #endif
-        }
 
         if (nRead <= 0)
         {
-            if(pSSL)
-            {
-                int nSSLError = SSL_get_error(pSSL, nRead);
-
-                switch (nSSLError)
-                {
-                    case SSL_ERROR_NONE:
-                    {
-                        // no real error, just try again...
-                        break;
-                    }
-
-                    case SSL_ERROR_SSL:
-                    {
-                        // peer disconnected...
-                        debug::error(FUNCTION, "Peer disconnected." );
-                        nError.store(ERR_get_error());
-                        break;
-                    }
-
-                    case SSL_ERROR_ZERO_RETURN:
-                    {
-                        // peer disconnected...
-                        debug::error(FUNCTION, "Peer disconnected." );
-                        nError.store(ERR_get_error());
-                        break;
-                    }
-
-                    case SSL_ERROR_WANT_READ:
-                    {
-                        // no data available right now as it needs to read more from the underlying socket
-                        break;
-                    }
-
-                    case SSL_ERROR_WANT_WRITE:
-                    {
-                        // socket not writable right now, wait and try again
-                        break;
-                    }
-
-                    default:
-                    {
-                        nError.store(ERR_get_error());
-                        break;
-                    }
-                }
-
-                /* Check if an error occurred before logging */
-                if(nError.load() > 0)
-                    debug::log(3, FUNCTION, "SSL_read failed ",  addr.ToString(), " (", nError, " ", ERR_reason_error_string(nError), ")");
-
-            }
-            else
-            {
-                nError = WSAGetLastError();
-                debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (", nError, " ", strerror(nError), ")");
-            }
+            nError = WSAGetLastError();
+            debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (", nError, " ", strerror(nError), ")");
         }
         else if(nRead > 0)
             nLastRecv = runtime::timestamp(true);
@@ -779,79 +781,21 @@ namespace LLP
         /* Reset the error status */
         nError.store(0);
 
+        if(pSSL)
+            return ReadTLS(vData.data(), nBytes);
+
         int32_t nRead = 0;
 
-        if(pSSL)
-            nRead = SSL_read(pSSL, (int8_t*)&vData[0], nBytes);
-        else
-        {
         #ifdef WIN32
             nRead = static_cast<int32_t>(recv(fd, (char*)&vData[0], nBytes, MSG_DONTWAIT));
         #else
             nRead = static_cast<int32_t>(recv(fd, (int8_t*)&vData[0], nBytes, MSG_DONTWAIT));
         #endif
-        }
 
-
-        if (nRead < 0)
+        if (nRead <= 0)
         {
-            if(pSSL)
-            {
-                int nSSLError = SSL_get_error(pSSL, nRead);
-
-                switch (nSSLError)
-                {
-                    case SSL_ERROR_NONE:
-                    {
-                        // no real error, just try again...
-                        break;
-                    }
-
-                    case SSL_ERROR_SSL:
-                    {
-                        // peer disconnected...
-                        debug::error(FUNCTION, "Peer disconnected." );
-                        nError.store(ERR_get_error());
-                        break;
-                    }
-
-                    case SSL_ERROR_ZERO_RETURN:
-                    {
-                        // peer disconnected...
-                        debug::error(FUNCTION, "Peer disconnected." );
-                        nError.store(ERR_get_error());
-                        break;
-                    }
-
-                    case SSL_ERROR_WANT_READ:
-                    {
-                        // no data available right now as it needs to read more from the underlying socket
-                        break;
-                    }
-
-                    case SSL_ERROR_WANT_WRITE:
-                    {
-                        // socket not writable right now, wait and try again
-                        break;
-                    }
-
-                    default:
-                    {
-                        nError.store(ERR_get_error());
-                        break;
-                    }
-                }
-
-                /* Check if an error occurred before logging */
-                if(nError.load() > 0)
-                    debug::log(3, FUNCTION, "SSL_read failed ",  addr.ToString(), " (", nError, " ", ERR_reason_error_string(nError), ")");
-
-            }
-            else
-            {
-                nError = WSAGetLastError();
-                debug::log(3, FUNCTION, "read failed ",  addr.ToString(), " (", nError, " ", strerror(nError), ")");
-            }
+            nError = WSAGetLastError();
+            debug::log(3, FUNCTION, "read failed ", addr.ToString(), " (", nError, " ", strerror(nError), ")");
         }
         else if(nRead > 0)
             nLastRecv = runtime::timestamp(true);
@@ -1226,7 +1170,15 @@ namespace LLP
     const char *Socket::Error() const
     {
         if(pSSL)
-            return ERR_reason_error_string(error_code());
+        {
+            switch(error_code())
+            {
+                case SSL_ERROR_ZERO_RETURN: return "TLS close notification";
+                case SSL_ERROR_SSL: return "TLS protocol error";
+                case SSL_ERROR_SYSCALL: return "TLS transport error";
+                default: return "TLS socket error";
+            }
+        }
 
         return strerror(error_code());
     }
@@ -1257,6 +1209,9 @@ namespace LLP
     {
         if(fSSL && pSSL == nullptr)
         {
+            nTLSReadOffset = 0;
+            nTLSReadSize = 0;
+            fTLSReadWantsWrite.store(false);
             pSSL = SSL_new(pContext ? pContext : pSSL_CTX);
             if(pSSL)
                 SSL_set_mode(pSSL, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);

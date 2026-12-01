@@ -19,7 +19,9 @@ ________________________________________________________________________________
 #include <LLP/templates/socket.h>
 
 #include <chrono>
+#include <deque>
 #include <sstream>
+#include <unordered_set>
 
 #include <LLP/types/tritium.h>
 #include <LLP/types/time.h>
@@ -548,7 +550,9 @@ namespace LLP
                     }
 
                     /* Disconnect if the socket was disconnected by peer (need for Windows) */
-                    if(POLLFDS.at(nIndex).revents & POLLHUP)
+                    if((POLLFDS.at(nIndex).revents & POLLHUP)
+                       && !(POLLFDS.at(nIndex).revents & POLLIN)
+                       && !CONNECTION->TLSBuffered())
                     {
                         remove_connection_with_event(nIndex, DISCONNECT::PEER);
                         continue;
@@ -568,7 +572,7 @@ namespace LLP
                      * default 600s) and partial-packet watchdog (30s) will catch genuinely
                      * dead connections instead. */
                     const bool fHasPartialPacket =
-                        !CONNECTION->INCOMING.IsNull() && !CONNECTION->PacketComplete();
+                        CONNECTION->HasPartialPacket();
                     const bool fMiningConnection =
                         std::is_same<ProtocolType, Miner>::value
                         || std::is_same<ProtocolType, StatelessMinerConnection>::value;
@@ -1160,7 +1164,7 @@ namespace LLP
          * NOT gated by IsTimeoutExempt() — even authenticated miners get
          * disconnected if a frame is stuck mid-read. */
         const bool fHasPartialPacket =
-            !CONNECTION->INCOMING.IsNull() && !CONNECTION->PacketComplete();
+            CONNECTION->HasPartialPacket();
 
         if(fHasPartialPacket
         && CONNECTION->Timeout(PARTIAL_PACKET_TIMEOUT_MS, Socket::READ))
@@ -1233,6 +1237,8 @@ namespace LLP
 
         /* Epoll event buffer — stack allocated for zero-alloc hot path. */
         struct epoll_event vEvents[MAX_EPOLL_EVENTS];
+        std::deque<std::pair<uint32_t, std::shared_ptr<ProtocolType>>> vTLSReady;
+        std::unordered_set<ProtocolType*> setTLSReady;
 
         /* The main mining I/O loop. */
         while(!fDestruct.load() && !config::fShutdown.load())
@@ -1270,9 +1276,11 @@ namespace LLP
             /* ── EPOLL WAIT ─────────────────────────────────────────────────
              * Block for at most nMiningWaitMs (default 1ms).
              * Returns only fds with pending events — no scanning idle sockets. */
-            const int32_t nReady = ::epoll_wait(m_nEpollFd, vEvents, MAX_EPOLL_EVENTS, nMiningWaitMs);
+            const int32_t nKernelReady = ::epoll_wait(m_nEpollFd, vEvents,
+                vTLSReady.empty() ? MAX_EPOLL_EVENTS : MAX_EPOLL_EVENTS / 2,
+                vTLSReady.empty() ? nMiningWaitMs : 0);
 
-            if(nReady < 0)
+            if(nKernelReady < 0)
             {
                 /* EINTR is normal during signal handling. */
                 const int nSavedErrno = errno;
@@ -1280,6 +1288,23 @@ namespace LLP
                     debug::error(FUNCTION, "epoll_wait failed errno=", nSavedErrno);
                 runtime::sleep(1);
                 continue;
+            }
+
+            int32_t nReady = nKernelReady;
+            std::shared_ptr<ProtocolType> vExpected[MAX_EPOLL_EVENTS];
+            while(nReady < MAX_EPOLL_EVENTS && !vTLSReady.empty())
+            {
+                const auto pending = vTLSReady.front();
+                vTLSReady.pop_front();
+                const auto& connection = pending.second;
+                setTLSReady.erase(connection.get());
+                if(pending.first >= CONNECTIONS->size()
+                   || CONNECTIONS->at(pending.first) != connection)
+                    continue;
+                vEvents[nReady].data.u32 = pending.first;
+                vEvents[nReady].events = EPOLLIN;
+                vExpected[nReady] = connection;
+                ++nReady;
             }
 
             /* ── PROCESS READY CONNECTIONS ──────────────────────────────────
@@ -1300,6 +1325,8 @@ namespace LLP
                     continue;
 
                 std::shared_ptr<ProtocolType> CONNECTION = CONNECTIONS->at(nIndex);
+                if(vExpected[i] && vExpected[i] != CONNECTION)
+                    continue;
 
                 try
                 {
@@ -1315,7 +1342,9 @@ namespace LLP
                     }
 
                     /* Handle peer disconnect. */
-                    if(vEvents[i].events & EPOLLHUP)
+                    if((vEvents[i].events & EPOLLHUP)
+                       && !(vEvents[i].events & EPOLLIN)
+                       && !CONNECTION->TLSBuffered())
                     {
                         remove_connection_with_event(nIndex, DISCONNECT::PEER);
                         continue;
@@ -1329,7 +1358,9 @@ namespace LLP
                     }
 
                     /* Handle EPOLLIN: data ready to read. */
-                    if(vEvents[i].events & EPOLLIN)
+                    if((vEvents[i].events & EPOLLIN)
+                       || ((vEvents[i].events & EPOLLHUP) && CONNECTION->TLSBuffered())
+                       || ((vEvents[i].events & EPOLLOUT) && CONNECTION->TLSReadWantsWrite()))
                     {
                         /* POLLIN with Available()==0 check (same as poll path).
                          * Mining connections get the generous 5s window. */
@@ -1338,7 +1369,7 @@ namespace LLP
                             /* Only disconnect if this is a sustained empty-read and
                              * the connection is not authenticated or has a partial packet. */
                             const bool fHasPartialPacket =
-                                !CONNECTION->INCOMING.IsNull() && !CONNECTION->PacketComplete();
+                                CONNECTION->HasPartialPacket();
 
                             if(!fHasPartialPacket
                             && !CONNECTION->IsTimeoutExempt()
@@ -1350,7 +1381,13 @@ namespace LLP
                         }
 
                         /* Read available data into the packet assembler. */
+                        const uint64_t nBytesBefore = CONNECTION->ReceivedBytes();
                         CONNECTION->ReadPacket();
+                        if(CONNECTION->Errors())
+                        {
+                            remove_connection_with_event(nIndex, DISCONNECT::ERRORS);
+                            continue;
+                        }
 
                         /* Handle DDOS scoring. */
                         if(fDDOS.load() && CONNECTION->DDOS && !CONNECTION->addr.IsLocal())
@@ -1388,6 +1425,12 @@ namespace LLP
                             CONNECTION->Event(EVENTS::PROCESSED);
                             CONNECTION->ResetPacket();
                         }
+
+                        if(CONNECTION->ReceivedBytes() != nBytesBefore
+                           && CONNECTION->TLSBuffered()
+                           && !CONNECTION->TLSReadWantsWrite()
+                           && setTLSReady.insert(CONNECTION.get()).second)
+                            vTLSReady.emplace_back(nIndex, CONNECTION);
                     }
 
                     /* Handle EPOLLOUT: service pending outbound queue/buffer only
