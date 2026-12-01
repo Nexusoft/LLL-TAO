@@ -36,6 +36,7 @@ ________________________________________________________________________________
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace LLP
 {
@@ -478,6 +479,8 @@ namespace LLP
 
     private:
 
+        std::vector<uint8_t> vIncomingHeader;
+
         PeerBestRetry m_peerBestRetry;
         MiningTipReports m_miningTipReports;
         bool TryFinalizeSync();
@@ -717,6 +720,11 @@ namespace LLP
          *
          **/
         void ReadPacket() final;
+
+        bool HasPartialPacket() const
+        {
+            return !vIncomingHeader.empty() || (!INCOMING.IsNull() && !PacketComplete());
+        }
 
 
         /** Authorized

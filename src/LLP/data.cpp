@@ -39,6 +39,14 @@ namespace LLP
 {
     namespace
     {
+        template <typename ProtocolType>
+        bool HasPartialPacket(const ProtocolType& connection)
+        {
+            if constexpr (std::is_same_v<ProtocolType, TritiumNode>)
+                return connection.HasPartialPacket();
+            return !connection.INCOMING.IsNull() && !connection.PacketComplete();
+        }
+
         template <typename PacketType, typename = void>
         struct has_frame_fields : std::false_type {};
 
@@ -567,8 +575,7 @@ namespace LLP
                      * authenticated sessions.  The scoped read-idle timeout (GetReadTimeout,
                      * default 600s) and partial-packet watchdog (30s) will catch genuinely
                      * dead connections instead. */
-                    const bool fHasPartialPacket =
-                        !CONNECTION->INCOMING.IsNull() && !CONNECTION->PacketComplete();
+                    const bool fHasPartialPacket = HasPartialPacket(*CONNECTION);
                     const bool fMiningConnection =
                         std::is_same<ProtocolType, Miner>::value
                         || std::is_same<ProtocolType, StatelessMinerConnection>::value;
@@ -1159,8 +1166,7 @@ namespace LLP
          * for longer than PARTIAL_PACKET_TIMEOUT_MS, disconnect.  This is
          * NOT gated by IsTimeoutExempt() — even authenticated miners get
          * disconnected if a frame is stuck mid-read. */
-        const bool fHasPartialPacket =
-            !CONNECTION->INCOMING.IsNull() && !CONNECTION->PacketComplete();
+        const bool fHasPartialPacket = HasPartialPacket(*CONNECTION);
 
         if(fHasPartialPacket
         && CONNECTION->Timeout(PARTIAL_PACKET_TIMEOUT_MS, Socket::READ))
@@ -1337,8 +1343,7 @@ namespace LLP
                         {
                             /* Only disconnect if this is a sustained empty-read and
                              * the connection is not authenticated or has a partial packet. */
-                            const bool fHasPartialPacket =
-                                !CONNECTION->INCOMING.IsNull() && !CONNECTION->PacketComplete();
+                            const bool fHasPartialPacket = HasPartialPacket(*CONNECTION);
 
                             if(!fHasPartialPacket
                             && !CONNECTION->IsTimeoutExempt()

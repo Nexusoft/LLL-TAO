@@ -948,6 +948,75 @@ TEST_CASE("Connection flush producers share the wait mutex", "[llp][peer-recover
     REQUIRE((peer.HasQueuedPackets() || peer.Buffered()));
 }
 
+TEST_CASE("Tritium preserves fragmented TLS headers", "[llp][tritium][tls][framing]")
+{
+    REQUIRE(LLP::pSSL_CTX != nullptr);
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(client);
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    int sockets[2] = {-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), sockets[0]) == 1);
+    auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+    LLP::Socket accepted(sockets[1], LLP::BaseAddress("127.0.0.1", 12345), true);
+    REQUIRE(handshake.get() == 1);
+    REQUIRE(accepted.IsSSL());
+    LLP::TritiumNode peer(accepted, nullptr);
+
+    LLP::MessagePacket packet(7);
+    packet.DATA = {0x11, 0x22, 0x33};
+    packet.LENGTH = static_cast<uint32_t>(packet.DATA.size());
+    const auto frame = packet.GetBytes();
+    for(size_t i = 0; i < frame.size(); ++i)
+    {
+        REQUIRE(SSL_write(ssl.get(), &frame[i], 1) == 1);
+        peer.ReadPacket();
+        REQUIRE(peer.PacketComplete() == (i + 1 == frame.size()));
+        REQUIRE(peer.HasPartialPacket() == (i + 1 != frame.size()));
+    }
+    REQUIRE(peer.INCOMING.MESSAGE == packet.MESSAGE);
+    REQUIRE(peer.INCOMING.DATA == packet.DATA);
+    peer.ResetPacket();
+
+    std::vector<uint8_t> batch(frame);
+    batch.insert(batch.end(), frame.begin(), frame.end());
+    REQUIRE(SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size())) == static_cast<int>(batch.size()));
+    peer.ReadPacket();
+    REQUIRE(peer.PacketComplete());
+    REQUIRE(peer.INCOMING.DATA == packet.DATA);
+    peer.ResetPacket();
+    peer.ReadPacket();
+    REQUIRE(peer.PacketComplete());
+    REQUIRE(peer.INCOMING.DATA == packet.DATA);
+    peer.Close();
+    ::close(sockets[0]);
+}
+
+TEST_CASE("Tritium preserves fragmented plaintext headers", "[llp][tritium][framing]")
+{
+    int sockets[2] = {-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    LLP::Socket accepted(sockets[1], LLP::BaseAddress("127.0.0.1", 12345));
+    LLP::TritiumNode peer(accepted, nullptr);
+    LLP::MessagePacket packet(7);
+    packet.DATA = {0x11, 0x22, 0x33};
+    packet.LENGTH = static_cast<uint32_t>(packet.DATA.size());
+    const auto frame = packet.GetBytes();
+    for(size_t i = 0; i < frame.size(); ++i)
+    {
+        REQUIRE(::send(sockets[0], &frame[i], 1, 0) == 1);
+        peer.ReadPacket();
+        REQUIRE(peer.PacketComplete() == (i + 1 == frame.size()));
+        REQUIRE(peer.HasPartialPacket() == (i + 1 != frame.size()));
+    }
+    REQUIRE(peer.INCOMING.MESSAGE == packet.MESSAGE);
+    REQUIRE(peer.INCOMING.DATA == packet.DATA);
+    peer.Close();
+    ::close(sockets[0]);
+}
+
 TEST_CASE("Outgoing TLS requires a completed handshake", "[llp][peer-recovery][ssl]")
 {
     bool complete = false;
