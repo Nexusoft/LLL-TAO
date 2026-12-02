@@ -28,13 +28,14 @@ def listening_ports():
     }
 
 
-def context(version):
+def context(version, minimum=None):
     client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if version < ssl.TLSVersion.TLSv1_2:
         client.set_ciphers("DEFAULT:@SECLEVEL=0")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        client.minimum_version = client.maximum_version = version
+        client.minimum_version = version if minimum is None else minimum
+        client.maximum_version = version
     client.check_hostname = False
     client.verify_mode = ssl.CERT_NONE
     return client
@@ -56,7 +57,7 @@ def verify(p2p_tls):
 
     allowed = ((ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3"))
     for session, (version, expected) in enumerate(allowed, 2):
-        client = context(version)
+        client = context(version, minimum=ssl.TLSVersion.TLSv1_2)
         with socket.create_connection((HOST, p2p_tls), timeout=5) as raw:
             with client.wrap_socket(raw, server_hostname="localhost") as peer:
                 assert peer.version() == expected
@@ -65,6 +66,8 @@ def verify(p2p_tls):
 
         connection = http.client.HTTPSConnection(HOST, API_TLS, context=client, timeout=5)
         try:
+            connection.connect()
+            assert connection.sock.version() == expected
             connection.request("GET", "/system/get/info")
             with connection.getresponse() as response:
                 assert response.status == 200, response.status
@@ -81,10 +84,14 @@ def verify(p2p_tls):
                         raise AssertionError(f"{port} unexpectedly accepted {version.name}")
                 except ssl.SSLError as error:
                     assert error.reason == "TLSV1_ALERT_PROTOCOL_VERSION", error
+        print(f"Tritium and API rejected {version.name} with a protocol-version alert")
 
 
 def main(binary):
-    if {name for _, name in socket.if_nameindex()} != {"lo"} or listening_ports():
+    if (
+        Path("/proc/self/ns/net").readlink() == Path("/proc/1/ns/net").readlink()
+        or listening_ports()
+    ):
         raise SystemExit("Run in a fresh Linux network namespace; see tests/smoke/README.md")
 
     with tempfile.TemporaryDirectory(prefix="nexus-legacy-tls-") as directory:
