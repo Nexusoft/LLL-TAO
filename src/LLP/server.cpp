@@ -149,6 +149,8 @@ namespace LLP
         {
             /* Open listening sockets. */
             OpenListening();
+            if(config::fShutdown.load())
+                return;
 
             /* We don't create plaintext listener if SSL is required. */
             if(!CONFIG.REQUIRE_SSL)

@@ -369,6 +369,9 @@ int main(int argc, char** argv)
 
     /* Check for failures or shutdown. */
     bool fFailed = config::fShutdown.load();
+    bool fDispatchInitialized = false;
+    bool fLegacyInitialized = false;
+    bool fLLPFailed = false;
     if(!fFailed)
     {
         /* Initialize LLD. */
@@ -377,6 +380,7 @@ int main(int argc, char** argv)
 
         /* Initialize dispatch relays. */
         TAO::Ledger::Dispatch::Initialize();
+        fDispatchInitialized = true;
 
 
         /* Initialize ChainState. */
@@ -388,7 +392,8 @@ int main(int argc, char** argv)
 
 
         /* Initialize Legacy Environment. */
-        if(!Legacy::Initialize())
+        fLegacyInitialized = Legacy::Initialize();
+        if(!fLegacyInitialized)
         {
             config::fShutdown.store(true);
             fFailed = true;
@@ -396,9 +401,16 @@ int main(int argc, char** argv)
 
 
         /* Initialize the Lower Level Protocol. */
-        LLP::Initialize();
+        if(!fFailed && (!LLP::Initialize() || config::fShutdown.load()))
+        {
+            config::fShutdown.store(true);
+            fLLPFailed = true;
+            fFailed = true;
+        }
+    }
 
-
+    if(!fFailed)
+    {
         /* Startup performance metric. */
         debug::log(0, FUNCTION, "Started up in ", timer.ElapsedMilliseconds(), "ms");
 
@@ -448,12 +460,10 @@ int main(int argc, char** argv)
             TAO::Ledger::PRIVATE_CONDITION.notify_all();
             thread.join();
         }
-
-
-        /* Shutdown dispatch. */
-        TAO::Ledger::Dispatch::Shutdown();
     }
 
+    if(fDispatchInitialized)
+        TAO::Ledger::Dispatch::Shutdown();
 
     /* Shutdown metrics. */
     timer.Reset();
@@ -475,8 +485,7 @@ int main(int argc, char** argv)
     LLD::Shutdown();
 
 
-    /* We check failed here as wallet could have cause failed startup via the fShutdown flag. */
-    if(!fFailed)
+    if(fLegacyInitialized)
         Legacy::Shutdown();
 
 
@@ -488,5 +497,5 @@ int main(int argc, char** argv)
     debug::Shutdown();
 
 
-    return 0;
+    return fLLPFailed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
