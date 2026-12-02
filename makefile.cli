@@ -875,6 +875,7 @@ LIBS+= -l kernel32 \
 	-l ws2_32 \
 	-l shlwapi \
 	-l crypt32 \
+	-l bcrypt \
 	-l iphlpapi
 DEFS+= -DWIN32 \
 	-D_WINDOWS
