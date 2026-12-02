@@ -19,6 +19,8 @@ ________________________________________________________________________________
 #include <LLP/templates/data.h>
 #include <LLP/types/miner.h>
 #include <LLP/types/stateless_miner_connection.h>
+#include <LLP/types/time.h>
+#include <LLP/include/falcon_constants.h>
 #include <LLP/include/mining_tls.h>
 #include <LLC/include/x509_cert.h>
 
@@ -363,6 +365,109 @@ TEST_CASE("Mining TLS supports ChaCha preference and AES fallback", "[socket][tl
 #ifdef __linux__
 namespace
 {
+    struct DataThreadTestState
+    {
+        std::atomic<int> processed{0};
+        std::atomic<int> disconnectReason{-1};
+    };
+
+    class TestTimeConnection : public LLP::TimeNode
+    {
+        DataThreadTestState& state;
+
+    public:
+        TestTimeConnection(const LLP::Socket& socket, DataThreadTestState& stateIn)
+        : TimeNode(socket, nullptr, false), state(stateIn) {}
+
+        bool IsTimeoutExempt() const override { return true; }
+
+        void Event(uint8_t event, uint32_t reason = 0) override
+        {
+            if(event == LLP::EVENTS::DISCONNECT)
+                state.disconnectReason.store(static_cast<int>(reason));
+        }
+
+        bool ProcessPacket() override
+        {
+            ++state.processed;
+            return true;
+        }
+    };
+
+    template <class Protocol>
+    std::weak_ptr<Protocol> InstallTestConnection(LLP::DataThread<Protocol>& thread,
+        std::shared_ptr<Protocol> connection)
+    {
+        connection->fCONNECTED.store(true);
+        connection->nDataThread = thread.ID;
+        connection->nDataIndex = 0;
+        connection->FLUSH_CONDITION = &thread.FLUSH_CONDITION;
+        connection->FLUSH_CONDITION_MUTEX = &thread.FLUSH_CONDITION_MUTEX;
+        std::weak_ptr<Protocol> weak = connection;
+        {
+            std::scoped_lock lock(thread.DATA_CONDITION_MUTEX);
+            thread.CONNECTIONS->push_back(connection);
+            if(thread.m_nEpollFd >= 0)
+            {
+                epoll_event event{};
+                event.events = EPOLLIN | EPOLLHUP | EPOLLERR;
+                event.data.u32 = 0;
+                REQUIRE(epoll_ctl(thread.m_nEpollFd, EPOLL_CTL_ADD, connection->fd, &event) == 0);
+            }
+            ++thread.nIncoming;
+        }
+        thread.CONDITION.notify_all();
+        return weak;
+    }
+
+    template <class Predicate>
+    bool WaitUntil(Predicate predicate)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while(!predicate() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return predicate();
+    }
+
+    template <class Protocol>
+    void CheckHangupDrainsFrames(bool withFrames)
+    {
+        int fds[2] = {-1, -1};
+        REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        const std::vector<uint8_t> frame{253, 0, 0, 0, 0};
+        if(withFrames)
+        {
+            REQUIRE(send(fds[0], frame.data(), frame.size(), 0) == static_cast<ssize_t>(frame.size()));
+            REQUIRE(send(fds[0], frame.data(), frame.size(), 0) == static_cast<ssize_t>(frame.size()));
+        }
+        REQUIRE(close(fds[0]) == 0);
+        pollfd poller{fds[1], POLLIN, 0};
+        REQUIRE(poll(&poller, 1, 0) == 1);
+        REQUIRE((poller.revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP));
+
+        DataThreadTestState state;
+        LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345));
+        LLP::DataThread<Protocol> thread(999, false, 0, 0, 60, true);
+        const auto before = Protocol::REQUESTS.load();
+        std::shared_ptr<Protocol> connection;
+        if constexpr(std::is_same_v<Protocol, LLP::TimeNode>)
+            connection = std::make_shared<TestTimeConnection>(accepted, state);
+        else
+        {
+            connection = std::make_shared<LLP::Miner>(accepted, nullptr, false);
+            connection->SetAuthenticatedForTests(true);
+        }
+        auto weak = InstallTestConnection(thread, connection);
+        connection.reset();
+        REQUIRE(WaitUntil([&] { return weak.expired(); }));
+        REQUIRE(Protocol::REQUESTS.load() == before + (withFrames ? 2 : 0));
+        if constexpr(std::is_same_v<Protocol, LLP::TimeNode>)
+        {
+            REQUIRE(state.disconnectReason.load() == LLP::DISCONNECT::PEER);
+            REQUIRE(state.processed.load() == (withFrames ? 2 : 0));
+        }
+    }
+
     template <class MinerType>
     void CheckTLSMiningEpoll(const std::vector<uint8_t>& frame)
     {
@@ -408,11 +513,130 @@ namespace
     }
 }
 
+TEST_CASE("Hung-up connections drain frames and then disconnect", "[socket][poll][epoll][hangup]")
+{
+    SECTION("portable poll without data") { CheckHangupDrainsFrames<LLP::TimeNode>(false); }
+    SECTION("portable poll with data") { CheckHangupDrainsFrames<LLP::TimeNode>(true); }
+    SECTION("mining epoll without data") { CheckHangupDrainsFrames<LLP::Miner>(false); }
+}
+
+TEST_CASE("Portable poll drains TLS frames before handling hangup", "[socket][tls][poll][hangup]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    REQUIRE(SSL_CTX_set_max_proto_version(server.get(), TLS1_2_VERSION) == 1);
+    REQUIRE(SSL_CTX_set_max_proto_version(client.get(), TLS1_2_VERSION) == 1);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+    LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345), true, server.get());
+    REQUIRE(handshake.get() == 1);
+    REQUIRE(accepted.IsSSL());
+
+    const std::vector<uint8_t> batch{253, 0, 0, 0, 0, 253, 0, 0, 0, 0};
+    REQUIRE(SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size())) == static_cast<int>(batch.size()));
+    REQUIRE(close(fds[0]) == 0);
+    pollfd poller{fds[1], POLLIN, 0};
+    REQUIRE(poll(&poller, 1, 0) == 1);
+    REQUIRE((poller.revents & POLLERR) == 0);
+    REQUIRE(accepted.Available() > 0);
+
+    DataThreadTestState state;
+    LLP::DataThread<LLP::TimeNode> thread(999, false, 0, 0, 60);
+    auto connection = std::make_shared<TestTimeConnection>(accepted, state);
+    auto weak = InstallTestConnection<LLP::TimeNode>(thread, connection);
+    connection.reset();
+    REQUIRE(WaitUntil([&] { return weak.expired(); }));
+    REQUIRE(state.disconnectReason.load() == LLP::DISCONNECT::PEER);
+    REQUIRE(state.processed.load() == 2);
+}
+
+TEST_CASE("Mining epoll releases stale TLS work after the last connection", "[socket][tls][epoll]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+    LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345), true, server.get());
+    REQUIRE(handshake.get() == 1);
+    REQUIRE(accepted.IsSSL());
+
+    LLP::DataThread<LLP::Miner> thread(999, false, 0, 0, 60, true);
+    REQUIRE(thread.m_nEpollFd >= 0);
+    auto connection = std::make_shared<LLP::Miner>(accepted, nullptr, false);
+    auto weak = InstallTestConnection(thread, connection);
+    const auto before = LLP::Miner::REQUESTS.load();
+    const std::vector<uint8_t> status{219, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0};
+    const timeval readTimeout{3, 0};
+    REQUIRE(setsockopt(fds[0], SOL_SOCKET, SO_RCVTIMEO, &readTimeout, sizeof(readTimeout)) == 0);
+    REQUIRE(SSL_write(ssl.get(), status.data(), static_cast<int>(status.size())) == static_cast<int>(status.size()));
+    pollfd poller{fds[0], POLLIN, 0};
+    REQUIRE(poll(&poller, 1, 3000) == 1);
+    uint8_t response[256];
+    REQUIRE(SSL_read(ssl.get(), response, sizeof(response)) > 0);
+
+    std::vector<uint8_t> batch(status);
+    batch.insert(batch.end(), status.begin(), status.end());
+    const uint32_t authSize = LLP::FalconConstants::MINER_AUTH_INIT_MIN;
+    batch.insert(batch.end(), {207, static_cast<uint8_t>(authSize >> 24),
+        static_cast<uint8_t>(authSize >> 16), static_cast<uint8_t>(authSize >> 8),
+        static_cast<uint8_t>(authSize)});
+    batch.resize(batch.size() + authSize, 0);
+    struct VerboseGuard
+    {
+        int32_t previous = config::nVerbose.exchange(1);
+        ~VerboseGuard() { config::nVerbose.store(previous); }
+    } verboseGuard;
+    const uint64_t bytesBefore = connection->ReceivedBytes();
+    /* Pause at the first header log while another TLS record makes epoll ready.
+     * The next batch then contains both kernel and synthetic events. */
+    std::unique_lock<std::mutex> logLock(debug::DEBUG_MUTEX);
+    const int batchWritten = SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size()));
+    const bool entered = WaitUntil([&] { return connection->ReceivedBytes() >= bytesBefore + 5; });
+    const uint8_t more = 219;
+    const int written = entered ? SSL_write(ssl.get(), &more, 1) : 0;
+    logLock.unlock();
+    connection.reset();
+    REQUIRE(batchWritten == static_cast<int>(batch.size()));
+    REQUIRE(entered);
+    REQUIRE(written == 1);
+    REQUIRE(WaitUntil([&] { return weak.expired(); }));
+    REQUIRE(LLP::Miner::REQUESTS.load() == before + 4);
+    close(fds[0]);
+}
+
 TEST_CASE("Mining epoll drains multiple frames from a TLS record", "[socket][tls][epoll]")
 {
     SECTION("legacy lane")
     {
         CheckTLSMiningEpoll<LLP::Miner>({253, 0, 0, 0, 0});
+    }
+    SECTION("legacy session status")
+    {
+        CheckTLSMiningEpoll<LLP::Miner>({219, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0});
     }
     SECTION("stateless lane")
     {

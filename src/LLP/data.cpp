@@ -551,7 +551,7 @@ namespace LLP
 
                     /* Disconnect if the socket was disconnected by peer (need for Windows) */
                     if((POLLFDS.at(nIndex).revents & POLLHUP)
-                       && !(POLLFDS.at(nIndex).revents & POLLIN)
+                       && CONNECTION->Available() == 0
                        && !CONNECTION->TLSBuffered())
                     {
                         remove_connection_with_event(nIndex, DISCONNECT::PEER);
@@ -1243,11 +1243,10 @@ namespace LLP
         /* The main mining I/O loop. */
         while(!fDestruct.load() && !config::fShutdown.load())
         {
-            /* Keep data threads waiting for work.
-             * Same condition as poll() path: wait until connections exist. */
+            /* Process queued TLS work even if its connection was removed. */
             std::unique_lock<std::mutex> CONDITION_LOCK(DATA_CONDITION_MUTEX);
             CONDITION.wait(CONDITION_LOCK,
-            [this]
+            [this, &vTLSReady]
             {
                 if(fDestruct.load() || config::fShutdown.load())
                     return true;
@@ -1255,7 +1254,7 @@ namespace LLP
                 if(config::fSuspendProtocol.load())
                     return false;
 
-                return nIncoming.load() > 0 || nOutbound.load() > 0;
+                return nIncoming.load() > 0 || nOutbound.load() > 0 || !vTLSReady.empty();
             });
             CONDITION_LOCK.unlock();
 
@@ -1343,7 +1342,7 @@ namespace LLP
 
                     /* Handle peer disconnect. */
                     if((vEvents[i].events & EPOLLHUP)
-                       && !(vEvents[i].events & EPOLLIN)
+                       && CONNECTION->Available() == 0
                        && !CONNECTION->TLSBuffered())
                     {
                         remove_connection_with_event(nIndex, DISCONNECT::PEER);
@@ -1357,9 +1356,9 @@ namespace LLP
                         continue;
                     }
 
-                    /* Handle EPOLLIN: data ready to read. */
+                    /* Drain remaining data on hangup as well as read readiness. */
                     if((vEvents[i].events & EPOLLIN)
-                       || ((vEvents[i].events & EPOLLHUP) && CONNECTION->TLSBuffered())
+                       || (vEvents[i].events & EPOLLHUP)
                        || ((vEvents[i].events & EPOLLOUT) && CONNECTION->TLSReadWantsWrite()))
                     {
                         /* POLLIN with Available()==0 check (same as poll path).
