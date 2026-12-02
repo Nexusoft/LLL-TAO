@@ -113,7 +113,7 @@ namespace LLP
             return debug::error(FUNCTION, error);
         SSL_CTX_set_verify(candidate.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, VerifyCertificate);
         SSL_CTX_set_session_cache_mode(candidate.get(), SSL_SESS_CACHE_OFF);
-        SSL_CTX_set_options(candidate.get(), SSL_OP_NO_TICKET);
+        SSL_CTX_set_options(candidate.get(), SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
         SSL_CTX_set_alpn_select_cb(candidate.get(), SelectProtocol, nullptr);
         context = std::move(candidate);
         pins = std::move(store);
