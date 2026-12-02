@@ -48,7 +48,11 @@ the testnet number minus one on numbered testnets. They are independent of
 `-port`, which remains the legacy service port. A manual `-connect` or
 `-addnode` can specify `host:tls-port` (bracket IPv6 with a port).
 `-p2ptlslocal=1` binds both Tritium listeners to loopback and disables their
-UPnP mappings; without it the enabled listeners bind publicly.
+UPnP mappings; without it the enabled listeners bind publicly. For a routed
+test, set `llpallowip=<peer-source-ip>:<tls-listener-port>` on the receiving
+node and add a separate entry for the plaintext listener in compatibility
+mode. Use the source IP the receiver sees after NAT. This allowlist grants
+network access; it does not identify a peer or associate plaintext with a pin.
 `-addnode` attempts the explicit endpoint at startup/resume; recurring
 manager discovery uses numeric addresses and the default destination port.
 There is no advertised TLS-port capability or authenticated DNS/IP alias
