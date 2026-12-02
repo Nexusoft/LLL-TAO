@@ -540,6 +540,7 @@ namespace LLP
 
             /* Attempt to close the socket our side to clean up resources */
             closesocket(fd);
+            fd = INVALID_SOCKET;
 
             return false;
         }
