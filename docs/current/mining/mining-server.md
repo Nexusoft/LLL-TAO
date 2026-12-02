@@ -443,6 +443,8 @@ The default TLS listener ports are 9325 (stateless) and 8325 (legacy).
 `miningsslrequired=1` suppresses the plaintext mining listeners.
 The experimental mining listener prefers ChaCha20-Poly1305, with AES-GCM
 fallback for compatible TLS 1.2 and 1.3 peers.
+Set `verbose=3` to log TLS handshake and I/O error codes, OpenSSL diagnostics,
+and underlying socket errors when troubleshooting.
 This draft requires OpenSSL 1.1.1 or later; the Arch-specific OpenSSL 1.0
 linker configuration in `makefile.cli` is not compatible.
 

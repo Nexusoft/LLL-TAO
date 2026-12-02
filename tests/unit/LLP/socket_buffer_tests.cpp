@@ -25,6 +25,7 @@ ________________________________________________________________________________
 
 #include <Util/include/args.h>
 #include <Util/include/config.h>
+#include <Util/include/debug.h>
 #include <Util/include/runtime.h>
 
 #include <openssl/ssl.h>
@@ -38,6 +39,8 @@ ________________________________________________________________________________
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <iostream>
+#include <sstream>
 
 #ifndef WIN32
 #include <sys/socket.h>
@@ -83,6 +86,8 @@ namespace
     public:
         explicit TestFrameConnection(const LLP::Socket& socket)
         : ConnectionType(socket, nullptr) {}
+
+        using ConnectionType::ReadFrameField;
 
     protected:
         void Event(uint8_t, uint32_t) override {}
@@ -186,6 +191,126 @@ namespace
         connection.Close();
         close(fds[0]);
     }
+}
+
+TEST_CASE("Frame field bounds do not trigger reads or underflow", "[socket][framing]")
+{
+    LLP::Socket socket;
+    TestFrameConnection<LLP::Connection> connection(socket);
+    int32_t available = 0;
+    std::vector<uint8_t> field{1, 2};
+    REQUIRE(connection.ReadFrameField(field, 2, available));
+    available = 7;
+    REQUIRE_FALSE(connection.ReadFrameField(field, 1, available));
+    REQUIRE_FALSE(connection.Errors());
+    REQUIRE(field == std::vector<uint8_t>{1, 2});
+    REQUIRE(available == 7);
+}
+
+TEST_CASE("Plaintext reads report errors without treating EOF as an error", "[socket][read][error]")
+{
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    LLP::Socket socket(fds[1], LLP::BaseAddress());
+    std::vector<uint8_t> bytes(1);
+    std::vector<int8_t> signedBytes(1);
+
+    REQUIRE(close(fds[0]) == 0);
+    errno = EBADF;
+    REQUIRE(socket.Read(bytes, bytes.size()) == 0);
+    REQUIRE_FALSE(socket.Errors());
+    errno = EBADF;
+    REQUIRE(socket.Read(signedBytes, signedBytes.size()) == 0);
+    REQUIRE_FALSE(socket.Errors());
+
+    REQUIRE(close(fds[1]) == 0);
+    REQUIRE(socket.Read(bytes, bytes.size()) == -1);
+    REQUIRE(socket.Errors());
+    REQUIRE(std::string(socket.Error()) == std::strerror(EBADF));
+    REQUIRE(socket.Read(signedBytes, signedBytes.size()) == -1);
+    REQUIRE(socket.Errors());
+    REQUIRE(std::string(socket.Error()) == std::strerror(EBADF));
+    socket.fd = INVALID_SOCKET;
+}
+
+TEST_CASE("TLS failures log protocol and transport diagnostics", "[socket][tls][error]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+    LLP::Socket socket(fds[1], LLP::BaseAddress(), true, server.get());
+    REQUIRE(handshake.get() == 1);
+    REQUIRE(socket.IsSSL());
+
+    enum class Failure { ProtocolRead, TransportRead, TransportWrite };
+    Failure failure = Failure::ProtocolRead;
+    SECTION("invalid record reports the OpenSSL error")
+    {
+        const uint8_t invalidRecord[] = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
+        REQUIRE(send(fds[0], invalidRecord, sizeof(invalidRecord), 0)
+                == static_cast<ssize_t>(sizeof(invalidRecord)));
+    }
+    SECTION("failed transport reports the saved system error")
+    {
+        REQUIRE(close(fds[1]) == 0);
+        failure = Failure::TransportRead;
+    }
+    SECTION("failed TLS write reports the saved system error")
+    {
+        REQUIRE(close(fds[1]) == 0);
+        failure = Failure::TransportWrite;
+    }
+
+    std::ostringstream output;
+    const int32_t previousVerbose = config::nVerbose.exchange(3);
+    std::streambuf* previous = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(debug::DEBUG_MUTEX);
+        previous = std::cout.rdbuf(output.rdbuf());
+    }
+    std::vector<uint8_t> bytes(1);
+    const int32_t result = failure == Failure::TransportWrite
+        ? socket.Write(bytes, bytes.size()) : socket.Read(bytes, bytes.size());
+    {
+        std::lock_guard<std::mutex> lock(debug::DEBUG_MUTEX);
+        std::cout.rdbuf(previous);
+    }
+    config::nVerbose.store(previousVerbose);
+    if(failure != Failure::ProtocolRead)
+        socket.fd = INVALID_SOCKET;
+
+    REQUIRE(result <= 0);
+    REQUIRE(socket.Errors());
+    const std::string log = output.str();
+    REQUIRE(log.find(failure == Failure::TransportWrite ? "SSL_write failed" : "SSL_read failed")
+            != std::string::npos);
+    if(failure != Failure::ProtocolRead)
+    {
+        REQUIRE(log.find("SSL error " + std::to_string(SSL_ERROR_SYSCALL)) != std::string::npos);
+        REQUIRE(log.find("socket error " + std::to_string(EBADF)) != std::string::npos);
+        REQUIRE(log.find(std::strerror(EBADF)) != std::string::npos);
+    }
+    else
+    {
+        REQUIRE(log.find("SSL error " + std::to_string(SSL_ERROR_SSL)) != std::string::npos);
+        REQUIRE(log.find("[error:") != std::string::npos);
+    }
+    socket.Close();
+    close(fds[0]);
 }
 
 TEST_CASE("TLS frame fields survive record fragmentation and coalescing", "[socket][tls][framing]")
