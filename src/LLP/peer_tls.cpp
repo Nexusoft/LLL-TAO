@@ -100,7 +100,7 @@ namespace LLP
                            : "nexus-tritium/1/mainnet";
         alpn = static_cast<char>(protocol.size()) + protocol;
 
-        const auto directory = std::filesystem::path(config::GetDataDir()) / "p2p-tls";
+        const auto directory = config::GetDataDir() + "p2p-tls";
         if(::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
             return debug::error(FUNCTION, "Cannot create P2P TLS identity directory: ", std::strerror(errno));
         auto store = std::make_unique<PeerTLSPins>(directory);

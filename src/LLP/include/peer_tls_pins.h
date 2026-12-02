@@ -13,7 +13,6 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -39,7 +38,7 @@ namespace LLP
 
     class PeerTLSPins
     {
-        std::filesystem::path directory;
+        std::string directory;
         std::mutex mutex;
 
         static std::string Hex(const unsigned char* data, size_t size)
@@ -55,7 +54,7 @@ namespace LLP
             return value;
         }
 
-        bool PathFor(const std::string& endpoint, std::filesystem::path& path, std::string& error) const
+        bool PathFor(const std::string& endpoint, std::string& path, std::string& error) const
         {
             if(endpoint.empty())
             {
@@ -103,7 +102,7 @@ namespace LLP
         }
 #endif
 
-        PeerPinStatus Read(const std::filesystem::path& path, std::string& value,
+        PeerPinStatus Read(const std::string& path, std::string& value,
                            size_t limit, std::string& error) const
         {
 #ifdef _WIN32
@@ -158,7 +157,7 @@ namespace LLP
 #endif
         }
 
-        bool WriteNew(const std::filesystem::path& path, const std::string& value, std::string& error) const
+        bool WriteNew(const std::string& path, const std::string& value, std::string& error) const
         {
 #ifdef _WIN32
             error = "Peer identity storage is not implemented on Windows";
@@ -228,7 +227,7 @@ namespace LLP
         }
 
     public:
-        explicit PeerTLSPins(std::filesystem::path path) : directory(std::move(path)) {}
+        explicit PeerTLSPins(std::string path) : directory(std::move(path)) {}
 
         bool InitializeIdentity(SSL_CTX* context, std::string& error)
         {
@@ -245,7 +244,7 @@ namespace LLP
                 std::string data;
                 ~Secret() { if(!data.empty()) OPENSSL_cleanse(data.data(), data.size()); }
             } pem;
-            const std::filesystem::path path("identity.pem");
+            const std::string path("identity.pem");
             const auto status = Read(path, pem.data, 65536, error);
             if(status == PeerPinStatus::Error)
                 return false;
@@ -352,7 +351,7 @@ namespace LLP
         {
             std::lock_guard<std::mutex> lock(mutex);
             error.clear();
-            std::filesystem::path path;
+            std::string path;
             std::string pin;
             if(!PathFor(endpoint, path, error))
                 return PeerPinStatus::Error;
@@ -393,7 +392,7 @@ namespace LLP
                 return PeerPinResult::Error;
             }
 
-            std::filesystem::path path;
+            std::string path;
             if(!PathFor(endpoint, path, error))
                 return PeerPinResult::Error;
             const std::string observed = Hex(digest.data(), size);
