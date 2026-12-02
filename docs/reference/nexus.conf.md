@@ -672,6 +672,11 @@ apiauth=0
 **Default:** `0`  
 **Description:** Enable SSL/TLS for various services
 
+TLS connections using the shared LLP context require TLS 1.2 or newer.
+Peers and API clients limited to TLS 1.0/1.1 must be upgraded. This protocol
+floor does not enable TLS, authenticate peers, or change which listeners and
+outbound peer paths can use plaintext.
+
 **Example:**
 ```ini
 ssl=1
@@ -683,7 +688,9 @@ ssl=1
 
 **Type:** Integer (0 or 1)
 **Default:** `0`  
-**Description:** Require SSL/TLS for all connections
+**Description:** Disable plaintext fallback in legacy peer connection paths
+that consult this setting. This is not a global TLS-only policy: not all
+paths consult it (for example, built-in Tritium seed dials).
 
 **Example:**
 ```ini

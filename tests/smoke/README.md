@@ -43,6 +43,20 @@ From inside, run this command to start two nexus daemons and the prime solo mine
 
 # Local Nexus smoke testing info.
 
+## Legacy LLP TLS protocol floor
+
+On Linux with Python 3.9+ linked against an OpenSSL with TLS 1.0 through 1.3
+available, run from the repository root in an isolated network namespace:
+
+```bash
+sudo unshare --net -- sh -c 'ip link set lo up && python3 tests/smoke/legacy_tls_floor.py ./nexus'
+```
+
+The test uses a disposable data directory and deliberately permits older
+versions in the library policy. Core should still reject TLS 1.0/1.1 and
+exchange peer and API messages over TLS 1.2/1.3. The separate plaintext
+Tritium listener should still work.
+
 The other scripts in this directory are designed help you smoke test nexus locally.
 
 ## Prereq: Install the CPU mining code
