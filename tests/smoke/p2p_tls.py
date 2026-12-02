@@ -103,12 +103,12 @@ def rejected_without_certificate(tls_port):
 def run(binary, root):
     api_a, api_b, api_c, legacy_port, tls_port = ports(5)
     listen = ("-p2ptls=1", "-p2ptlslocal=1", f"-port={legacy_port}", f"-p2ptlsport={tls_port}")
-    dial = ("-p2ptls=1", "-p2ptlsrequired=1", "-listen=0", f"-connect={HOST}:{tls_port}")
+    dial = ("-p2ptls=1", "-listen=0", f"-connect={HOST}:{tls_port}")
 
     pin = None
     for _ in range(2):
         with node(binary, root, "server", api_a, *listen, "-p2ptlsrequired=1"):
-            with node(binary, root, "dialer", api_b, *dial):
+            with node(binary, root, "dialer", api_b, *dial, "-p2ptlsrequired=1"):
                 wait_for(lambda: has_peer(api_b, True, True), "outbound TLS peer did not exchange VERSION")
                 wait_for(lambda: has_peer(api_a, True, False), "inbound TLS peer did not exchange VERSION")
                 try:
@@ -128,6 +128,23 @@ def run(binary, root):
             wait_for(lambda: "does not match the stored pin" in log.read_text(errors="replace"),
                      "replacement key was not rejected by the pin gate")
             assert peers(api_b) == [], "peer published despite a pin mismatch"
+
+    with socket.socket() as legacy_endpoint:
+        legacy_endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        legacy_endpoint.bind((HOST, legacy_port))
+        legacy_endpoint.listen()
+        legacy_endpoint.settimeout(1)
+        with node(binary, root, "unknown", api_c, "-p2ptls=1", "-listen=0",
+                  f"-p2ptlspeerport={tls_port}", f"-port={legacy_port}", f"-connect={HOST}") as log:
+            wait_for(lambda: f"Connection failed {HOST}:{tls_port}" in log.read_text(errors="replace"),
+                     "the pilot did not attempt the unavailable TLS port")
+            try:
+                connection, _ = legacy_endpoint.accept()
+            except TimeoutError:
+                pass
+            else:
+                connection.close()
+                raise AssertionError("compatibility mode fell back to the plaintext port")
 
     with node(binary, root, "server", api_a, *listen):
         with node(binary, root, "dialer", api_b, *dial):
