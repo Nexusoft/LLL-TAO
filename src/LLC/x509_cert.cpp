@@ -36,6 +36,7 @@ namespace LLC
     {
         bool SetSelfSignedName(X509* certificate, const std::string& commonName)
         {
+            /* The old C=ORG entry failed OpenSSL's two-character country limit. */
             std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), X509_NAME_free);
             return name
                 && X509_NAME_add_entry_by_txt(name.get(), "O", MBSTRING_ASC,
@@ -46,11 +47,26 @@ namespace LLC
                 && X509_set_issuer_name(certificate, name.get()) == 1;
         }
 
+        const unsigned char* ASN1Data(const ASN1_STRING* value)
+        {
+            if(!value)
+                return nullptr;
+
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+            return value->data;
+#else
+            return ASN1_STRING_get0_data(value);
+#endif
+        }
+
         std::string CertificateTime(const ASN1_TIME* time)
         {
-            const auto* data = ASN1_STRING_get0_data(time);
+            const auto* data = ASN1Data(time);
+            if(!data)
+                return std::string();
+
             const int size = ASN1_STRING_length(time);
-            return data && size > 0
+            return size > 0
                 ? std::string(reinterpret_cast<const char*>(data), size) : std::string();
         }
     }
@@ -610,8 +626,9 @@ namespace LLC
         uint8_t nVersion = X509_get_version(px509);
 
         /* Get the certificate serial number */
-        const auto* serial = X509_get0_serialNumber(px509);
-        const uint8_t nSerial = ASN1_STRING_length(serial) > 0 ? *ASN1_STRING_get0_data(serial) : 0;
+        const auto* serial = X509_get_serialNumber(px509);
+        const auto* serialData = ASN1Data(serial);
+        const uint8_t nSerial = serialData && ASN1_STRING_length(serial) > 0 ? *serialData : 0;
 
         /* Get the subject line */
         char *str = X509_NAME_oneline(X509_get_subject_name(px509), 0, 0);
@@ -627,10 +644,10 @@ namespace LLC
         uint8_t nSigScheme = X509_get_signature_nid(px509);
 
         /* Not before time */
-        const std::string strNotBefore = CertificateTime(X509_get0_notBefore(px509));
+        const std::string strNotBefore = CertificateTime(X509_get_notBefore(px509));
 
         /* Not after time */
-        const std::string strNotAfter = CertificateTime(X509_get0_notAfter(px509));
+        const std::string strNotAfter = CertificateTime(X509_get_notAfter(px509));
 
         /* Public key */
         std::vector<uint8_t> vchKey;
