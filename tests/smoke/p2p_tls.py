@@ -86,16 +86,19 @@ def node(binary, root, name, api, *arguments):
                     process.wait()
 
 
-def rejected_without_certificate(tls_port):
+def rejected_without_certificate(tls_port, server_identity):
     client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     client.check_hostname = False
-    client.verify_mode = ssl.CERT_NONE
+    client.load_verify_locations(cafile=str(server_identity))
+    client.minimum_version = ssl.TLSVersion.TLSv1_2
     client.maximum_version = ssl.TLSVersion.TLSv1_2
     client.set_alpn_protocols(["nexus-tritium/1/testnet-1"])
     with socket.create_connection((HOST, tls_port), timeout=5) as sock:
         try:
             with client.wrap_socket(sock, server_hostname=HOST):
                 raise AssertionError("Tritium TLS accepted a client without a certificate")
+        except ssl.SSLCertVerificationError:
+            raise
         except ssl.SSLError:
             pass
 
@@ -116,7 +119,8 @@ def run(binary, root):
                         raise AssertionError("strict mode opened the plaintext listener")
                 except ConnectionRefusedError:
                     pass
-                rejected_without_certificate(tls_port)
+                server_identity, = (root / "server").rglob("identity.pem")
+                rejected_without_certificate(tls_port, server_identity)
         current_pin, = (root / "dialer").rglob("*.pin")
         observed = current_pin.read_bytes()
         if pin is not None:
