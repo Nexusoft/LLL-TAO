@@ -1,6 +1,7 @@
 #pragma once
 
 #include <LLP/include/network.h>
+#include <cstdint>
 #include <string>
 
 namespace LLP

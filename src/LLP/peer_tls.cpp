@@ -77,7 +77,7 @@ namespace LLP
             return true;
         }
 
-#ifdef WIN32
+#ifdef _WIN32
         return debug::error(FUNCTION, "P2P TLS pilot requires POSIX identity storage");
 #else
         if(config::fHybrid.load() || config::GetBoolArg("-private"))
