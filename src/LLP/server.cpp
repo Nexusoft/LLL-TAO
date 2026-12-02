@@ -393,7 +393,9 @@ namespace LLP
     bool Server<ProtocolType>::ConnectNode(const std::string& strAddress, std::shared_ptr<ProtocolType> &pNodeRet, bool fLookup)
     {
         /* Assemble the address from input parameters. */
-        BaseAddress addrConnect(strAddress, CONFIG.PORT_BASE, fLookup);
+        std::string strHost;
+        const BaseAddress addrConnect = UsesPeerTLS()
+            ? PeerTLS::Resolve(strAddress, fLookup, strHost) : BaseAddress(strAddress, CONFIG.PORT_BASE, fLookup);
 
         /* Make sure address is valid. */
         if(!addrConnect.IsValid())
@@ -420,7 +422,8 @@ namespace LLP
          DataThread<ProtocolType> *dt = THREADS_DATA[nThread];
 
          /* Attempt the connection. */
-         if(!dt->NewConnection(addrConnect, CONFIG.ENABLE_DDOS ? DDOS_MAP->at(addrConnect) : nullptr, false, pNodeRet))
+         if(!dt->NewConnection(addrConnect, CONFIG.ENABLE_DDOS ? DDOS_MAP->at(addrConnect) : nullptr,
+                               false, strHost, pNodeRet))
              return debug::drop(FUNCTION, "connection attempt for address ", addrConnect.ToStringIP(), " failed");
 
          /* TimeNode records CONNECTED before data-thread publication, so a
@@ -948,7 +951,7 @@ namespace LLP
                    fConnected = AddConnection(addr.ToStringIP(), GetPort(true), true, false);
 
                 /* If SSL connection failed or was not attempted and SSL is not required, attempt on the non-SSL port */
-                if(!fConnected && !CONFIG.REQUIRE_SSL && !config::fShutdown.load()
+                if(!fConnected && !CONFIG.REQUIRE_SSL && !UsesPeerTLS() && !config::fShutdown.load()
                    && !config::fSuspended.load() && !fStopManager.load())
                     fConnected = AddConnection(addr.ToStringIP(), GetPort(false), false, false);
 
@@ -1112,6 +1115,8 @@ namespace LLP
                             }
                         }
                     }
+                    else if(UsesPeerTLS() && fSSL)
+                        pContext = PeerTLS::Context();
                     Socket sockNew(hSocket, addr, fSSL, pContext);
 
                     /* Enable TCP keepalive on accepted connections ONLY for non-mining
@@ -1170,7 +1175,7 @@ namespace LLP
 
 
                     /* Check for errors accepting the connection */
-                    if(sockNew.Errors())
+                    if(sockNew.Errors() || (UsesPeerTLS() && !PeerTLS::Accept(sockNew, fSSL)))
                     {
                         debug::notice(FUNCTION, "Incoming Connection Request ",  addr.ToString(), " failed.");
                         sockNew.Close();

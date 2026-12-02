@@ -1299,6 +1299,7 @@ namespace LLP
     /* Determines if socket is using SSL encryption. */
     bool Socket::IsSSL() const
     {
+        RECURSIVE(SOCKET_MUTEX);
         if(pSSL != nullptr)
             return SSL_is_init_finished(pSSL);
 

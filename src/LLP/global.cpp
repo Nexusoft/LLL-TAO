@@ -138,6 +138,9 @@ namespace LLP
         if(!NetworkInitialize())
             return debug::error(FUNCTION, "NetworkInitialize: Failed initializing network resources.");
 
+        if(!PeerTLS::Initialize())
+            return false;
+
         /* Get our current hostname. */
         char chHostname[128];
         gethostname(chHostname, sizeof(chHostname));
@@ -236,6 +239,17 @@ namespace LLP
             CONFIG.ENABLE_REMOTE   = true;
             CONFIG.REQUIRE_SSL     = config::GetBoolArg(std::string("-sslrequired"), false);
             CONFIG.PORT_SSL        = 0; //TODO: this is disabled until SSL code can be refactored
+            if(PeerTLS::Enabled())
+            {
+                CONFIG.ENABLE_SSL = true;
+                CONFIG.REQUIRE_SSL = PeerTLS::Required();
+                CONFIG.PORT_SSL = PeerTLS::ListenPort();
+                if(config::GetBoolArg("-p2ptlslocal"))
+                {
+                    CONFIG.ENABLE_REMOTE = false;
+                    CONFIG.ENABLE_UPNP = false;
+                }
+            }
             CONFIG.MAX_INCOMING    = config::GetArg(std::string("-maxincoming"), 84);
             CONFIG.MAX_CONNECTIONS = config::GetArg(std::string("-maxconnections"), 100);
             CONFIG.MAX_THREADS     = config::GetArg(std::string("-threads"), 4);
@@ -737,6 +751,7 @@ namespace LLP
         servers.Reset();
 
         /* After all servers shut down, clean up underlying network resources. */
+        PeerTLS::Shutdown();
         NetworkShutdown();
     }
 

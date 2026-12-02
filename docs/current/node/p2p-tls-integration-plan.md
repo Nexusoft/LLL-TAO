@@ -1,9 +1,61 @@
 # P2P TLS Integration Plan
 
-**Status: design draft, not an enabled transport.** The identity and pin
-helpers in the parent draft are not connected to the Tritium server. This plan
-describes the remaining implementation and acceptance gates; it does not
-change node behavior.
+**Status: opt-in POSIX test pilot, not a production transport.** The pilot
+uses a separate TLS 1.2+ context and Tritium/network-specific ALPN. Both sides
+present a certificate; outbound connections check or persist the peer's public
+key before emitting the Tritium connect event. No mode dials plaintext once
+the pilot is enabled. Plaintext inbound is permitted only in compatibility mode.
+
+## Staged test
+
+1. **Framing and mining.** Validate fragmented Tritium headers independently
+   (LLL-TAO #754; the pin branch already carries the same repair). With the
+   mining TLS foundations (LLL-TAO #753 and NexusMiner #739), use an isolated
+   node plus miner and start with `miningssl=1` and `miningsslrequired=1`.
+   Follow the [mining configuration](../mining/mining-server.md#ssltls-encryption).
+   Try both logical lanes (`8323` with TLS destination `8325`, then `9323`
+   with TLS destination `9325`). Check Falcon authentication, work, a real
+   submission, and reconnect on both lanes. Repeat with a trusted client
+   certificate, a missing certificate and an untrusted certificate when
+   `miningsslclientca` is set. Keep a separate plaintext baseline for comparison.
+2. **Tritium strict mode.** After the stack is merged, build Core and run
+   `python3 tests/smoke/p2p_tls.py ./nexus`. It starts temporary loopback Core
+   processes and checks VERSION exchange over TLS, strict plaintext listener
+   suppression, inbound certificate requirement, pin restart persistence, a
+   replacement-key rejection, and mixed TLS/plaintext inbound from the same
+   IP in compatibility mode. For a manual test set `p2ptls=1`,
+   `p2ptlsrequired=1`, `p2ptlslocal=1`, and a unique `p2ptlsport` on each
+   listener. Set `connect=127.0.0.1:<other-node-tls-port>` on the dialer.
+   Verify `system/list/peers` reports `tls: true` and a nonzero `version`.
+3. **Compatibility and Interface.** Remove `p2ptlsrequired` only on a test
+   listener. Confirm a legacy inbound peer can coexist with a TLS inbound
+   peer from the same address. Confirm pilot nodes still refuse to dial
+   plaintext. If testing through the Interface, keep its API settings unchanged
+   and put the `p2ptls` settings in the embedded Core's `nexus.conf`. Do not
+   assume a Core binary without the pilot enforces these settings.
+
+Use distinct data directories; `p2p-tls/identity.pem` and `.pin` files are
+created below the network's data directory. Keep both in private backups. Do
+not delete a pin to recover connectivity without independently verifying the
+replacement key. Loss of the identity or changing the destination name/port
+does not migrate trust. The pilot has no automatic renewal or rotation.
+
+## Pilot endpoint contract
+
+`-p2ptlsport` sets the local TLS listener; `-p2ptlspeerport` sets the
+default remote TLS port. Both default to 7888 on mainnet and 7888 plus
+the testnet number minus one on numbered testnets. They are independent of
+`-port`, which remains the legacy service port. A manual `-connect` or
+`-addnode` can specify `host:tls-port` (bracket IPv6 with a port).
+`-p2ptlslocal=1` binds both Tritium listeners to loopback and disables their
+UPnP mappings; without it the enabled listeners bind publicly.
+`-addnode` attempts the explicit endpoint at startup/resume; recurring
+manager discovery uses numeric addresses and the default destination port.
+There is no advertised TLS-port capability or authenticated DNS/IP alias
+binding. Pins are scoped by network, logical host and TLS destination port;
+numeric manager entries do not inherit DNS pins.
+
+## Remaining production design
 
 ## Security and compatibility
 
@@ -13,9 +65,10 @@ packet formats unchanged. Do not reuse the global SSL context: its certificate
 verification callback accepts every certificate.
 
 Automatic first-contact pinning (TOFU) establishes continuity of a peer key,
-not the operator's identity. An attacker can intercept the first connection
-or make an unknown TLS endpoint appear unavailable, causing an opportunistic
-peer to choose plaintext. A pin does not authenticate another DNS alias or IP
+not the operator's identity. An attacker can intercept the first connection.
+Any future opportunistic outbound fallback would add another downgrade risk:
+an attacker could make an unknown TLS endpoint appear unavailable.
+A pin does not authenticate another DNS alias or IP
 address. Logged-in Interface keys are not used: Tritium login AUTH currently
 does not verify its signature.
 
@@ -97,9 +150,9 @@ guarantee.
    `DataThread::NewConnection` overloads currently publish separately; both
    must enforce the handshake gate. Preserve unrelated protocol behavior.
 4. **Typed outcomes.** Distinguish TCP endpoint-unavailable from TLS
-   handshake, certificate, pin, local I/O and shutdown failures. Only an
-   unknown endpoint with an unavailable TLS service may try plaintext in
-   compatibility mode; initially treat only an explicit TCP connection
+   handshake, certificate, pin, local I/O and shutdown failures.    Only an
+   unknown endpoint with an unavailable TLS service could be eligible for a
+   future opt-in outbound fallback; initially treat only an explicit TCP connection
    refusal as eligible, not a timeout, network error or TLS error. An
    on-path attacker can still forge a refusal on first contact. Never mark a
    peer connected until the selected transport passes its checks.
@@ -117,8 +170,8 @@ guarantee.
    losing or duplicating bytes.
 
 Keep the feature opt-in until the integration and operational gates below are
-met. Proposed node flags are `-p2ptls` (default off), `-p2ptlsrequired`
-(requires `-p2ptls`) and a validated `-p2ptlsport`. They must not alter
+met. The pilot flags `-p2ptls` (default off), `-p2ptlsrequired`
+(requires `-p2ptls`) and `-p2ptlsport` do not alter
 mining or other servers' TLS settings. The Interface currently passes
 `-p2pssl`, which the node ignores; do not silently repurpose that argument or
 the existing `-ssl` and `-sslrequired` behavior. Coordinate any Interface
@@ -131,8 +184,8 @@ migration and report unsupported or conflicting configurations explicitly.
   identities and pins. Confirm TLS is actually negotiated.
 - Exercise manager, seed, manual `-connect`, `-addnode` and `ConnectNode`
   paths; use both default and explicit ports and two services sharing an IP.
-- An unknown legacy peer can connect only in compatibility mode. A known
-  peer never falls back after TLS refusal, timeout, malformed handshake,
+- A legacy peer can connect inbound only in compatibility mode. Pilot peers
+  never dial plaintext, including after TLS refusal, timeout, malformed handshake,
   changed key, expired certificate, pin-store error or restart. TLS-required
   mode refuses all plaintext, including accepted inbound connections.
 - Verify no LLP connect event or packet is delivered before a successful pin

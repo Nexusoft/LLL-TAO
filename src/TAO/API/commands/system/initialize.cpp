@@ -432,6 +432,7 @@ namespace TAO
 
                     /* Flag indicating whether this was an outgoing connection or incoming */
                     obj["outgoing"] = connection.get()->fOUTGOING.load();
+                    obj["tls"]      = connection.get()->IsSSL();
 
                     /* The current height of the peer */
                     obj["height"]   = connection.get()->nCurrentHeight;

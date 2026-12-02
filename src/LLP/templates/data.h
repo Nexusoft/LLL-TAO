@@ -16,6 +16,7 @@ ________________________________________________________________________________
 #define NEXUS_LLP_TEMPLATES_DATA_H
 
 #include <LLP/include/network.h>
+#include <LLP/include/peer_tls.h>
 #include <LLP/include/version.h>
 
 #include <LLP/templates/ddos.h>
@@ -243,7 +244,8 @@ namespace LLP
          *
          **/
         template<typename... Args>
-        bool NewConnection(const BaseAddress &addr, DDOS_Filter* DDOS, const bool& fSSL, Args&&... args)
+        bool NewConnection(const BaseAddress &addr, DDOS_Filter* DDOS, bool fSSL,
+                           const std::string& strHost, Args&&... args)
         {
             try
             {
@@ -252,11 +254,8 @@ namespace LLP
                 if constexpr(std::is_same_v<ProtocolType, TimeNode>)
                     pnode->pAddressManager = pTimeAddressManager;
 
-                /* Set the SSL flag */
-                pnode->SetSSL(fSSL);
-
                 /* Attempt to make the connection. */
-                if(!pnode->Connect(addr))
+                if(!ConnectOutgoing(*pnode, addr, fSSL, strHost))
                 {
                     delete pnode;
                     return false;
@@ -327,7 +326,21 @@ namespace LLP
          *  @return Returns true if successfully added, false otherwise.
          *
          **/
-        bool NewConnection(const BaseAddress &addr, DDOS_Filter* DDOS, const bool& fSSL, std::shared_ptr<ProtocolType> &pNodeRet);
+        bool NewConnection(const BaseAddress &addr, DDOS_Filter* DDOS, bool fSSL,
+                           const std::string& strHost, std::shared_ptr<ProtocolType> &pNodeRet);
+
+    private:
+        static bool ConnectOutgoing(ProtocolType& node, const BaseAddress& addr, bool tls,
+                                    const std::string& host)
+        {
+            if constexpr(std::is_same_v<ProtocolType, TritiumNode>)
+                if(PeerTLS::Enabled())
+                    return PeerTLS::Connect(node, addr, host);
+            node.SetSSL(tls);
+            return node.Connect(addr);
+        }
+
+    public:
 
 
         /** DisconnectAll
