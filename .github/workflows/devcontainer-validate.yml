@@ -42,6 +42,14 @@ jobs:
       - name: Smoke build
         run: make -f makefile.cli -j2
 
+      - name: Upload Linux Node executable
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-node-linux-x86_64
+          path: nexus
+          if-no-files-found: error
+
       - name: Unit-test build
         # Clean object files produced by the smoke build before recompiling
         # with UNIT_TESTS=1.  make has no knowledge that -DUNIT_TESTS was
