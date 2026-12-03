@@ -149,6 +149,8 @@ namespace LLP
         {
             /* Open listening sockets. */
             OpenListening();
+            if(config::fShutdown.load())
+                return;
 
             /* We don't create plaintext listener if SSL is required. */
             if(!CONFIG.REQUIRE_SSL)
@@ -1096,7 +1098,21 @@ namespace LLP
                         DDOS_MAP->insert(std::make_pair(addr, new DDOS_Filter(CONFIG.DDOS_TIMESPAN)));
 
                     /* Establish a new socket with SSL on or off according to server. */
-                    Socket sockNew(hSocket, addr, fSSL);
+                    SSL_CTX* pContext = nullptr;
+                    if constexpr (is_miner_protocol_v<ProtocolType>)
+                    {
+                        if(fSSL)
+                        {
+                            pContext = pMiningSSL_CTX;
+                            if(!pContext)
+                            {
+                                debug::error(FUNCTION, "Mining TLS context unavailable; rejecting connection");
+                                closesocket(hSocket);
+                                continue;
+                            }
+                        }
+                    }
+                    Socket sockNew(hSocket, addr, fSSL, pContext);
 
                     /* Enable TCP keepalive on accepted connections ONLY for non-mining
                      * protocols.  Mining connections rely exclusively on the application-

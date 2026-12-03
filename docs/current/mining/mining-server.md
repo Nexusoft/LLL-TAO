@@ -420,21 +420,33 @@ miningtimespan=60     # Time window (seconds)
 
 ### SSL/TLS Encryption
 
-Optional transport layer security:
+> **Work in progress:** Mining TLS is not ready for deployment. Receive-stream
+> repairs still need end-to-end validation, and TLS write backpressure and
+> long-running mining remain unverified. Use a trusted encrypted tunnel meanwhile.
+
+The experimental mining listener uses a separate TLS context:
 
 ```ini
 # Enable SSL for mining
 miningssl=1
 miningsslrequired=1   # Reject non-SSL connections
-sslcert=/path/to/server.crt
-sslkey=/path/to/server.key
+miningsslcertificate=/path/to/server-chain.pem
+miningsslcertificatekey=/path/to/server-key.pem
+# Optional: require and verify a miner certificate issued by this CA
+# miningsslclientca=/path/to/client-ca.pem
 ```
 
-**Features:**
-- TLS 1.3 support
-- Perfect forward secrecy
-- Certificate validation
-- Optional client certificates
+The certificate must match the name or IP used by the miner and be trusted by
+its configured CA bundle. Both certificate and key are required; the shared
+API/P2P SSL context and its ephemeral certificate are not used for mining.
+The default TLS listener ports are 9325 (stateless) and 8325 (legacy).
+`miningsslrequired=1` suppresses the plaintext mining listeners.
+The experimental mining listener prefers ChaCha20-Poly1305, with AES-GCM
+fallback for compatible TLS 1.2 and 1.3 peers.
+Set `verbose=3` to log TLS handshake and I/O error codes, OpenSSL diagnostics,
+and underlying socket errors when troubleshooting.
+This draft requires OpenSSL 1.1.1 or later; the Arch-specific OpenSSL 1.0
+linker configuration in `makefile.cli` is not compatible.
 
 ### Key Whitelisting
 
@@ -470,6 +482,9 @@ minerallowkey=fedcba9876543210...
 |-----------|------|---------|-------------|
 | `miningssl` | bool | `false` | Enable SSL/TLS |
 | `miningsslrequired` | bool | `false` | Require SSL for all connections |
+| `miningsslcertificate` | path | none | PEM server certificate chain |
+| `miningsslcertificatekey` | path | none | PEM server private key |
+| `miningsslclientca` | path | none | Require client certificates from this CA |
 | `miningddos` | bool | `false` | Enable DDoS protection |
 | `minerallowkey` | string | none | Whitelist Falcon public keys |
 

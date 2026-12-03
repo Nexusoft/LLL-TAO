@@ -232,6 +232,8 @@ namespace LLP
     void BaseConnection<PacketType>::ResetPacket()
     {
         INCOMING.SetNull();
+        vFrameHeader.clear();
+        vFrameLength.clear();
     }
 
 
