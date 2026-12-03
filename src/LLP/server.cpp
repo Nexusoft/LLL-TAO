@@ -1100,6 +1100,53 @@ namespace LLP
                     if(CONFIG.ENABLE_DDOS && !DDOS_MAP->count(addr))
                         DDOS_MAP->insert(std::make_pair(addr, new DDOS_Filter(CONFIG.DDOS_TIMESPAN)));
 
+                    /* Check that an address is banned. */
+                    if(DDOS_MAP->count(addr))
+                    {
+                        /* Iterate the DDOS cScore (Connection score). */
+                        DDOS_MAP->at(addr)->cSCORE += 1;
+
+                        /* Check if we have exceeded our maximum scores. */
+                        if(DDOS_MAP->at(addr)-> cSCORE.Score() > CONFIG.DDOS_CSCORE)
+                            DDOS_MAP->at(addr)->Ban();
+
+                        /* Check if we have violated DDOS score thresholds. */
+                        if(!addr.IsLocal() && DDOS_MAP->at(addr)->Banned())
+                        {
+                            debug::notice(FUNCTION, "Incoming Connection Request ",  addr.ToString(), " refused... Banned.");
+                            closesocket(hSocket);
+
+                            continue;
+                        }
+                    }
+
+
+                    /* For mining protocols, also check auto-expiring cooldowns.
+                     * Mining violations use cooldowns instead of escalating DDOS bans,
+                     * so we must reject connections from IPs in cooldown here. */
+                    if constexpr (is_miner_protocol_v<ProtocolType>)
+                    {
+                        if(!addr.IsLocal() && AutoCooldownManager::Get().IsInCooldown(addr))
+                        {
+                            debug::notice(FUNCTION, "Incoming Connection Request ",
+                                addr.ToString(), " refused — in auto-cooldown (will auto-expire).");
+                            closesocket(hSocket);
+
+                            continue;
+                        }
+                    }
+
+
+                    /* Reject denied addresses before constructing a socket: TLS construction
+                     * performs a handshake and can block the listener. */
+                    if(!CheckPermissions(addr.ToStringIP(), fSSL ? CONFIG.PORT_SSL : CONFIG.PORT_BASE))
+                    {
+                        debug::notice(FUNCTION, "Connection Request ",  addr.ToString(), " refused... Denied by allowip whitelist.");
+                        closesocket(hSocket);
+
+                        continue;
+                    }
+
                     /* Establish a new socket with SSL on or off according to server. */
                     SSL_CTX* pContext = nullptr;
                     if constexpr (is_miner_protocol_v<ProtocolType>)
@@ -1137,57 +1184,10 @@ namespace LLP
                     if constexpr (!is_miner_protocol_v<ProtocolType>)
                         TcpKeepalive::ApplyKeepalive(hSocket);
 
-                    /* Check that an address is banned. */
-                    if(DDOS_MAP->count(addr))
-                    {
-                        /* Iterate the DDOS cScore (Connection score). */
-                        DDOS_MAP->at(addr)->cSCORE += 1;
-
-                        /* Check if we have exceeded our maximum scores. */
-                        if(DDOS_MAP->at(addr)-> cSCORE.Score() > CONFIG.DDOS_CSCORE)
-                            DDOS_MAP->at(addr)->Ban();
-
-                        /* Check if we have violated DDOS score thresholds. */
-                        if(!addr.IsLocal() && DDOS_MAP->at(addr)->Banned())
-                        {
-                            debug::notice(FUNCTION, "Incoming Connection Request ",  addr.ToString(), " refused... Banned.");
-                            sockNew.Close();
-
-                            continue;
-                        }
-                    }
-
-
-                    /* For mining protocols, also check auto-expiring cooldowns.
-                     * Mining violations use cooldowns instead of escalating DDOS bans,
-                     * so we must reject connections from IPs in cooldown here. */
-                    if constexpr (is_miner_protocol_v<ProtocolType>)
-                    {
-                        if(!addr.IsLocal() && AutoCooldownManager::Get().IsInCooldown(addr))
-                        {
-                            debug::notice(FUNCTION, "Incoming Connection Request ",
-                                addr.ToString(), " refused — in auto-cooldown (will auto-expire).");
-                            sockNew.Close();
-
-                            continue;
-                        }
-                    }
-
-
                     /* Check for errors accepting the connection */
                     if(sockNew.Errors() || (UsesPeerTLS() && !PeerTLS::Accept(sockNew, fSSL)))
                     {
                         debug::notice(FUNCTION, "Incoming Connection Request ",  addr.ToString(), " failed.");
-                        sockNew.Close();
-
-                        continue;
-                    }
-
-                    /* DDOS Operations: Only executed when DDOS is enabled. */
-                    if(!CheckPermissions(addr.ToStringIP(), fSSL ? CONFIG.PORT_SSL : CONFIG.PORT_BASE))
-                    {
-                        debug::notice(FUNCTION, "Connection Request ",  addr.ToString(), " refused... Denied by allowip whitelist.");
-
                         sockNew.Close();
 
                         continue;

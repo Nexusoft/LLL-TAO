@@ -34,6 +34,36 @@ the pilot is enabled. Plaintext inbound is permitted only in compatibility mode.
    and put the `p2ptls` settings in the embedded Core's `nexus.conf`. Do not
    assume a Core binary without the pilot enforces these settings.
 
+## VPN and address changes
+
+Changing the dialer's VPN server or source IP does not change its persistent
+key or the pin for its destination. If the receiver restricts its TLS port,
+its allowlist and firewall must permit the new source IP; check the IP it
+actually sees after VPN/NAT. Nonstandard TLS ports normally require an allowlist.
+For example, `llpallowip=203.0.113.42:7888` allows that source on port 7888;
+this parser accepts exact IPv4 octets and `*` wildcards, not CIDR. Keep any
+allowlist or firewall changes as narrow as practical. Existing connections
+may drop when the route changes. A VPN must permit inbound port forwarding
+if other nodes need to reach a listener through it; an outbound-only VPN need
+not accept inbound connections.
+
+The self-signed certificate is not bound to an IP address or hostname. Keep
+the same network data directory and `p2p-tls/identity.pem` when changing VPN
+servers or restarting; changing or losing the key causes peers that pinned
+this destination to reject it. Check system time and certificate expiry as
+well. Never share `identity.pem`: it contains the private key.
+
+If the *destination* changes IP, an explicitly configured stable DNS name
+and TLS port retain the same outbound pin, so the new server must present
+the same key. DNS answers can be cached for the life of a process; restart
+the dialer after changing DNS. Pilot `-connect` and `-addnode` attempts occur
+at startup/resume, not as recurring hostname retries. Connecting to a new
+numeric IP or different hostname/port instead creates a separate TOFU pin:
+independently verify the key on first contact; trust does not transfer from
+the old endpoint. Manager-discovered numeric endpoints likewise do not
+inherit a hostname pin. Never disable verification or delete pins just
+because a VPN address changed.
+
 Use distinct data directories; `p2p-tls/identity.pem` and `.pin` files are
 created below the network's data directory. Keep both in private backups. Do
 not delete a pin to recover connectivity without independently verifying the
@@ -81,6 +111,9 @@ that refuses plaintext inbound and outbound. A known outbound endpoint must
 never fall back to plaintext, including after restart. A failed handshake,
 pin mismatch or storage error is not evidence that an endpoint is legacy.
 TLS-required mode must fail closed if TLS cannot be initialized.
+The listener still performs one handshake at a time: an allowed client can
+stall it until the handshake deadline. Admission checks do not replace
+connection-rate limits or the remaining concurrent-handshake work.
 
 **Inbound limitation:** an accepted TCP connection contains an ephemeral
 source port, not a trustworthy listening endpoint. IP alone can represent
