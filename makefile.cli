@@ -339,6 +339,7 @@ ifdef UNIT_TESTS
 		   build/Tests_LLC_qtv_hook_bridge_test.o \
 		   build/Tests_LLC_test_genesis_endianness.o \
 		   build/Tests_LLC_uint1024.o \
+		   build/Tests_LLC_x509_cert.o \
 		   build/Tests_LLP_async_push_worker_tests.o \
 		   build/Tests_LLP_template_prewarmer_tests.o \
 		   build/Tests_LLP_base_address.o \
@@ -875,6 +876,7 @@ LIBS+= -l kernel32 \
 	-l ws2_32 \
 	-l shlwapi \
 	-l crypt32 \
+	-l bcrypt \
 	-l iphlpapi
 DEFS+= -DWIN32 \
 	-D_WINDOWS
@@ -1847,6 +1849,8 @@ build/Live_%.o: tests/live/%.cpp $(HEADERS)
 	sed -e 's/#.*//' -e 's/^[^:]*: *//' -e 's/ *\\$$//' \
 	-e '/^$$/ d' -e 's/$$/ :/' < $(@:%.o=%.d) >> $(@:%.o=%.P); \
 	rm -f $(@:%.o=%.d)
+
+-include $(wildcard build/*.P)
 
 ######################################################################################################################################################################################################
 ### END OF FILE

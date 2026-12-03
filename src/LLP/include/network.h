@@ -86,6 +86,9 @@ namespace LLP
     /* The global SSL Context for the LLP */
     extern SSL_CTX *pSSL_CTX;
 
+    /* Dedicated server context for the mining listeners, or nullptr if disabled. */
+    extern SSL_CTX *pMiningSSL_CTX;
+
 
     /** NetworkInitialize
      *

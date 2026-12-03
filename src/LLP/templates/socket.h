@@ -63,6 +63,13 @@ namespace LLP
         /** Keep track of last time data was received. **/
         std::atomic<uint64_t> nLastRecv;
 
+        /** Total plaintext bytes read, used to detect TLS receive progress. **/
+        std::atomic<uint64_t> nReceivedBytes{0};
+        std::atomic<bool> fTLSReadWantsWrite{false};
+        std::vector<uint8_t> vTLSReadBuffer;
+        size_t nTLSReadOffset{0};
+        size_t nTLSReadSize{0};
+
 
         /** The error codes for socket. **/
         std::atomic<int32_t> nError;
@@ -82,6 +89,9 @@ namespace LLP
          *  Protected by SOCKET_MUTEX (same as vBuffer).
          *  Always satisfies: m_nFlushOffset <= vBuffer.size(). **/
         size_t m_nFlushOffset;
+
+        /* An SSL_write that returns WANT_* must be retried with the same length. */
+        size_t m_nTLSRetrySize;
 
         /** Keep track of total buffered bytes. */
         std::atomic<uint64_t> nBufferSize;
@@ -120,7 +130,8 @@ namespace LLP
 
 
         /** The socket constructor. **/
-        Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL = false);
+        Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL = false,
+               SSL_CTX* pContext = nullptr);
 
 
         /** Constructor for socket
@@ -171,6 +182,12 @@ namespace LLP
          *
          **/
         int32_t Available() const;
+
+        /** OpenSSL may retain complete or partial records after the fd drains. **/
+        bool TLSBuffered() const;
+
+        uint64_t ReceivedBytes() const { return nReceivedBytes.load(); }
+        bool TLSReadWantsWrite() const { return fTLSReadWantsWrite.load(); }
 
 
         /** Close
@@ -295,7 +312,7 @@ namespace LLP
          *  @param[in] fSSL_ The flag to set SSL on or off.
          *
          **/
-         void SetSSL(bool fSSL);
+         void SetSSL(bool fSSL, SSL_CTX* pContext = nullptr);
 
 
          /** IsSSL
@@ -307,6 +324,8 @@ namespace LLP
 
 
     private:
+
+        int32_t ReadTLS(void* pData, size_t nBytes);
 
         /** error_code
          *

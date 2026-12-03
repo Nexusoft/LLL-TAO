@@ -53,36 +53,35 @@ namespace LLP
         int32_t nAvailable = Available();
 
         /* Handle Reading Packet Header (16-bit, big-endian). */
-        if(nAvailable >= 2 && INCOMING.IsNull())
+        if(INCOMING.IsNull())
         {
-            std::vector<uint8_t> HEADER(2, 0);
-            if(Read(HEADER, 2) == 2)
-            {
-                /* Decode 16-bit header (big-endian) */
-                uint16_t nOpcode16 = (static_cast<uint16_t>(HEADER[0]) << 8) | HEADER[1];
-                INCOMING.HEADER = nOpcode16;
-                nAvailable -= 2;
-            }
+            if(!ReadFrameField(vFrameHeader, 2, nAvailable))
+                return;
+            INCOMING.HEADER = (static_cast<uint16_t>(vFrameHeader[0]) << 8) | vFrameHeader[1];
+            vFrameHeader.clear();
         }
 
         /* Handle Reading Packet Length (32-bit, big-endian). */
-        if(nAvailable >= 4 && !INCOMING.IsNull() && !INCOMING.fLengthRead)
+        if(!INCOMING.IsNull() && !INCOMING.fLengthRead)
         {
-            std::vector<uint8_t> BYTES(4, 0);
-            if(Read(BYTES, 4) == 4)
+            if(ReadFrameField(vFrameLength, 4, nAvailable))
             {
-                INCOMING.SetLength(BYTES);
+                INCOMING.SetLength(vFrameLength);
                 Event(EVENTS::HEADER);
-                nAvailable -= 4;
+                if(fd == INVALID_SOCKET)
+                    return;
 
                 /* Skip reserve for oversized declarations; validation disconnects them later
                  * without trusting the wire length enough to allocate here. */
                 if(INCOMING.LENGTH > 0 && INCOMING.LENGTH <= OpcodeUtility::MAX_ANY_PACKET_LENGTH)
                     INCOMING.DATA.reserve(INCOMING.LENGTH);
+                vFrameLength.clear();
             }
         }
 
         /* Handle Reading Packet Data. */
+        if(IsSSL())
+            nAvailable = std::max<int32_t>(nAvailable, 1);
         if(INCOMING.Header() && nAvailable > 0 && !INCOMING.IsNull() && INCOMING.DATA.size() < INCOMING.LENGTH)
         {
             /* The maximum number of bytes to read is the number of bytes specified in the message length,

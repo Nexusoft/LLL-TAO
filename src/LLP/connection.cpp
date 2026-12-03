@@ -51,41 +51,32 @@ namespace LLP
      */
     void Connection::ReadPacket()
     {
-        /* Snapshot available bytes once — avoids up to three ioctl(FIONREAD)
-         * syscalls per ReadPacket() call (one per conditional below).  We
-         * subtract bytes as they are consumed; if the kernel accumulates more
-         * data between reads, it will be picked up on the next ReadPacket()
-         * invocation (next epoll/poll event).  This is safe for the
-         * non-blocking, event-driven model used by all DataThreads. */
         int32_t nAvailable = Available();
 
         /* Handle Reading Packet Type Header (8-bit). */
-        if(nAvailable >= 1 && INCOMING.IsNull())
+        if(INCOMING.IsNull())
         {
-            std::vector<uint8_t> HEADER(1, 255);
-            if(Read(HEADER, 1) == 1)
-            {
-                INCOMING.HEADER = HEADER[0];
-                nAvailable -= 1;
-            }
+            if(!ReadFrameField(vFrameHeader, 1, nAvailable))
+                return;
+            INCOMING.HEADER = vFrameHeader[0];
+            vFrameHeader.clear();
         }
 
         /* Read the packet length. */
-        if(nAvailable >= 4 && !INCOMING.IsNull() && !INCOMING.fLengthRead)
+        if(!INCOMING.IsNull() && !INCOMING.fLengthRead)
         {
-            /* Handle Reading Packet Length Header. */
-            std::vector<uint8_t> BYTES(4, 0);
-            if(Read(BYTES, 4) == 4)
+            if(ReadFrameField(vFrameLength, 4, nAvailable))
             {
-                INCOMING.SetLength(BYTES);
+                INCOMING.SetLength(vFrameLength);
                 Event(EVENTS::HEADER);
-                nAvailable -= 4;
+                if(fd == INVALID_SOCKET)
+                    return;
 
                 if(OpcodeUtility::LooksLikeStatelessFrameOnLegacy(
-                    INCOMING.HEADER, BYTES[0], INCOMING.LENGTH))
+                    INCOMING.HEADER, vFrameLength[0], INCOMING.LENGTH))
                 {
                     const uint16_t nLikelyOpcode =
-                        OpcodeUtility::Stateless::Mirror(BYTES[0]);
+                        OpcodeUtility::Stateless::Mirror(vFrameLength[0]);
                     debug::error(FUNCTION, "Likely stateless 16-bit frame on legacy 8323 lane from ",
                         GetAddress().ToStringIP(), ": first bytes look like opcode 0x",
                         std::hex, nLikelyOpcode, std::dec,
@@ -116,10 +107,13 @@ namespace LLP
                  * The declared length has already been validated above. */
                 if(INCOMING.LENGTH > 0)
                     INCOMING.DATA.reserve(INCOMING.LENGTH);
+                vFrameLength.clear();
             }
         }
 
         /* Handle Reading Packet Data. */
+        if(IsSSL())
+            nAvailable = std::max<int32_t>(nAvailable, 1);
         if(INCOMING.Header() && nAvailable > 0 && !INCOMING.IsNull() && INCOMING.DATA.size() < INCOMING.LENGTH)
         {
             /* The maximum number of bytes to read is the number of bytes specified in the message length,
@@ -140,7 +134,7 @@ namespace LLP
 
             /* If the packet is now considered complete, fire the packet complete event */
             if(INCOMING.Complete())
-                Event(EVENTS::PACKET, static_cast<uint32_t>(DATA.size()));
+                Event(EVENTS::PACKET, static_cast<uint32_t>(nRead > 0 ? nRead : 0));
         }
     }
 
