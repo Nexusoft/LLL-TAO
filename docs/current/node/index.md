@@ -11,6 +11,8 @@ Post-#690/#691 ledger/P2P recovery audits and chooser TIP lists live under **[au
 into peer connections. It does not enable encrypted node synchronization or
 enforce downgrade protection. First-contact pins establish continuity, not
 proof of an operator's identity; the initial connection can be intercepted.
+On POSIX, the helper rejects non-regular storage files and atomically publishes
+new owner-only identities and pins without overwriting existing entries.
 Live discovery, pin lifecycle and key rotation, Windows storage, transport
 integration, and end-to-end testing are still required before deployment.
 

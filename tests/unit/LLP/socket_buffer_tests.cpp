@@ -101,6 +101,27 @@ namespace
         });
     }
 
+    template <class Read>
+    auto CheckPeerStorageFIFO(const std::filesystem::path& path, Read read)
+    {
+        REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
+        auto result = std::async(std::launch::async, std::move(read));
+        const auto status = result.wait_for(std::chrono::seconds(2));
+        if(status == std::future_status::timeout)
+        {
+            // Release a blocking reader so the test reports a failure instead of hanging.
+            const int reader = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+            const int writer = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
+            result.wait();
+            if(writer >= 0)
+                ::close(writer);
+            if(reader >= 0)
+                ::close(reader);
+        }
+        REQUIRE(status == std::future_status::ready);
+        return result.get();
+    }
+
     template <class ConnectionType>
     class TestFrameConnection : public ConnectionType
     {
@@ -457,14 +478,23 @@ TEST_CASE("TLS peer pins persist and reject changed identities", "[socket][tls][
 
     std::filesystem::path pinPath;
     for(const auto& entry : std::filesystem::directory_iterator(cleanup.path))
-        if(entry.path().extension() == ".pin")
+        if(entry.path().filename() != "identity.pem")
+        {
+            REQUIRE(entry.path().extension() == ".pin");
+            REQUIRE(pinPath.empty());
             pinPath = entry.path();
+        }
     REQUIRE_FALSE(pinPath.empty());
     REQUIRE(::chmod(pinPath.c_str(), 0644) == 0);
     REQUIRE(afterRestart.Status(endpoint, error) == LLP::PeerPinStatus::Error);
     REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Error);
     LLP::PeerTLSPins missing(cleanup.path / "missing");
     REQUIRE(missing.Status(endpoint, error) == LLP::PeerPinStatus::Error);
+
+    REQUIRE(::unlink(pinPath.c_str()) == 0);
+    REQUIRE(CheckPeerStorageFIFO(pinPath, [&] { return afterRestart.Status(endpoint, error); })
+            == LLP::PeerPinStatus::Error);
+    REQUIRE_FALSE(error.empty());
 }
 
 TEST_CASE("Legacy transport is forbidden after a pin or TLS failure", "[socket][tls][peer-pins]")
@@ -511,8 +541,14 @@ TEST_CASE("Node TLS identity persists across context recreation", "[socket][tls]
     REQUIRE(X509_pubkey_digest(SSL_CTX_get0_certificate(second.get()), EVP_sha256(), secondDigest.data(), &secondSize) == 1);
     REQUIRE(firstSize == secondSize);
     REQUIRE(CRYPTO_memcmp(firstDigest.data(), secondDigest.data(), firstSize) == 0);
-    REQUIRE(::chmod((cleanup.path / "identity.pem").c_str(), 0644) == 0);
+    const auto identityPath = cleanup.path / "identity.pem";
+    REQUIRE(::chmod(identityPath.c_str(), 0644) == 0);
     REQUIRE_FALSE(afterRestart.InitializeIdentity(second.get(), error));
+    REQUIRE_FALSE(error.empty());
+
+    REQUIRE(::unlink(identityPath.c_str()) == 0);
+    REQUIRE_FALSE(CheckPeerStorageFIFO(identityPath,
+        [&] { return afterRestart.InitializeIdentity(second.get(), error); }));
     REQUIRE_FALSE(error.empty());
 }
 

@@ -92,6 +92,15 @@ namespace LLP
             }
             return fd;
         }
+
+        static int Sync(int fd)
+        {
+            int result;
+            do
+                result = ::fsync(fd);
+            while(result < 0 && errno == EINTR);
+            return result;
+        }
 #endif
 
         PeerPinStatus Read(const std::filesystem::path& path, std::string& value,
@@ -104,7 +113,7 @@ namespace LLP
             const int dirfd = OpenDirectory(error);
             if(dirfd < 0)
                 return PeerPinStatus::Error;
-            const int fd = ::openat(dirfd, path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            const int fd = ::openat(dirfd, path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
             if(fd < 0)
             {
                 const int saved = errno;
@@ -155,18 +164,38 @@ namespace LLP
             error = "Peer identity storage is not implemented on Windows";
             return false;
 #else
+            std::array<unsigned char, 16> nonce{};
+            if(RAND_bytes(nonce.data(), nonce.size()) != 1)
+            {
+                error = "Cannot generate temporary peer TLS filename";
+                return false;
+            }
+            const std::string temporary = ".peer-tls-" + Hex(nonce.data(), nonce.size()) + ".tmp";
+
             const int dirfd = OpenDirectory(error);
             if(dirfd < 0)
                 return false;
-            const int fd = ::openat(dirfd, path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            const int fd = ::openat(dirfd, temporary.c_str(),
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
             if(fd < 0)
             {
-                error = std::string("Cannot create peer identity file: ") + std::strerror(errno);
+                error = std::string("Cannot create temporary peer TLS file: ") + std::strerror(errno);
                 ::close(dirfd);
                 return false;
             }
-            size_t offset = 0;
+
             bool ok = true;
+            const auto fail = [&](const char* action, int cause)
+            {
+                if(ok)
+                    error = action;
+                else
+                    error += std::string("; ") + action;
+                error += std::string(": ") + std::strerror(cause);
+                ok = false;
+            };
+
+            size_t offset = 0;
             while(offset < value.size())
             {
                 const ssize_t count = ::write(fd, value.data() + offset, value.size() - offset);
@@ -174,21 +203,26 @@ namespace LLP
                     continue;
                 if(count <= 0)
                 {
-                    ok = false;
+                    fail("Cannot write temporary peer TLS file", count < 0 ? errno : EIO);
                     break;
                 }
                 offset += static_cast<size_t>(count);
             }
-            if(ok && ::fsync(fd) != 0)
-                ok = false;
+            if(ok && Sync(fd) != 0)
+                fail("Cannot sync temporary peer TLS file", errno);
             if(::close(fd) != 0)
-                ok = false;
-            if(ok && ::fsync(dirfd) != 0)
-                ok = false;
+                fail("Cannot close temporary peer TLS file", errno);
+
+            // A hard link publishes the complete file without replacing an existing entry.
+            const bool published = ok && ::linkat(dirfd, temporary.c_str(), dirfd, path.c_str(), 0) == 0;
+            if(ok && !published)
+                fail("Cannot publish peer TLS file", errno);
+            if(::unlinkat(dirfd, temporary.c_str(), 0) != 0)
+                fail("Cannot remove temporary peer TLS file", errno);
+            if(published && Sync(dirfd) != 0)
+                fail("Cannot sync peer pin directory", errno);
             if(::close(dirfd) != 0)
-                ok = false;
-            if(!ok)
-                error = "Could not persist peer identity file";
+                fail("Cannot close peer pin directory", errno);
             return ok;
 #endif
         }
