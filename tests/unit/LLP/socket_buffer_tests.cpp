@@ -22,13 +22,16 @@ ________________________________________________________________________________
 #include <LLP/types/time.h>
 #include <LLP/include/falcon_constants.h>
 #include <LLP/include/mining_tls.h>
+#include <LLP/include/peer_tls_pins.h>
 #include <LLC/include/x509_cert.h>
 
 #include <Util/include/args.h>
+#include <Util/include/config.h>
 #include <Util/include/debug.h>
 #include <Util/include/runtime.h>
 
 #include <openssl/ssl.h>
+#include <openssl/ui.h>
 #include <future>
 #include <memory>
 #include <vector>
@@ -38,6 +41,7 @@ ________________________________________________________________________________
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 
@@ -48,6 +52,7 @@ ________________________________________________________________________________
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #endif
 
 
@@ -95,6 +100,27 @@ namespace
                 });
             }
         });
+    }
+
+    template <class Read>
+    auto CheckPeerStorageFIFO(const std::filesystem::path& path, Read read)
+    {
+        REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
+        auto result = std::async(std::launch::async, std::move(read));
+        const auto status = result.wait_for(std::chrono::seconds(2));
+        if(status == std::future_status::timeout)
+        {
+            // Release a blocking reader so the test reports a failure instead of hanging.
+            const int reader = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+            const int writer = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
+            result.wait();
+            if(writer >= 0)
+                ::close(writer);
+            if(reader >= 0)
+                ::close(reader);
+        }
+        REQUIRE(status == std::future_status::ready);
+        return result.get();
     }
 
     template <class ConnectionType>
@@ -378,6 +404,190 @@ TEST_CASE("Mining TLS supports ChaCha preference and AES fallback", "[socket][tl
     }
     SECTION("TLS 1.3 AES") {
         CheckTLSFrames<LLP::Connection>({253, 0, 0, 0, 0}, TLS1_3_VERSION, true);
+    }
+}
+
+TEST_CASE("TLS peer pins persist and reject changed identities", "[socket][tls][peer-pins]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Session = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    const std::string pattern = config::GetDataDir() + "peer-pin-test-XXXXXX";
+    std::vector<char> directory(pattern.begin(), pattern.end());
+    directory.push_back('\0');
+    REQUIRE(::mkdtemp(directory.data()) != nullptr);
+    struct Cleanup
+    {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            std::error_code error;
+            for(const auto& entry : std::filesystem::directory_iterator(path, error))
+                std::filesystem::remove(entry.path(), error);
+            std::filesystem::remove(path, error);
+        }
+    } cleanup{directory.data()};
+    std::vector<char> otherDirectory(pattern.begin(), pattern.end());
+    otherDirectory.push_back('\0');
+    REQUIRE(::mkdtemp(otherDirectory.data()) != nullptr);
+    Cleanup otherCleanup{otherDirectory.data()};
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context restarted(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context replacement(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    REQUIRE(client);
+    REQUIRE(server);
+    REQUIRE(restarted);
+    REQUIRE(replacement);
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    const std::string endpoint = "127.0.0.1:19000";
+    LLP::PeerTLSPins pins(cleanup.path);
+    LLP::PeerTLSPins otherIdentity(otherCleanup.path);
+    std::string error;
+    REQUIRE(pins.InitializeIdentity(server.get(), error));
+    REQUIRE(otherIdentity.InitializeIdentity(replacement.get(), error));
+    REQUIRE(pins.Status(endpoint, error) == LLP::PeerPinStatus::Unknown);
+
+    auto verify = [&](SSL_CTX* serverContext, LLP::PeerTLSPins& store)
+    {
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        Session peer(SSL_new(client.get()), SSL_free);
+        Session listener(SSL_new(serverContext), SSL_free);
+        REQUIRE(peer);
+        REQUIRE(listener);
+        REQUIRE(SSL_set_fd(peer.get(), fds[0]) == 1);
+        REQUIRE(SSL_set_fd(listener.get(), fds[1]) == 1);
+        auto accepting = std::async(std::launch::async, [&] { return SSL_accept(listener.get()); });
+        REQUIRE(SSL_connect(peer.get()) == 1);
+        REQUIRE(accepting.get() == 1);
+        const auto result = store.VerifyAndPin(peer.get(), endpoint, error);
+        peer.reset();
+        listener.reset();
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return result;
+    };
+
+    REQUIRE(verify(server.get(), pins) == LLP::PeerPinResult::FirstContact);
+    REQUIRE(pins.Status(endpoint, error) == LLP::PeerPinStatus::Pinned);
+    LLP::PeerTLSPins afterRestart(cleanup.path);
+    REQUIRE(afterRestart.InitializeIdentity(restarted.get(), error));
+    REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Verified);
+    REQUIRE(verify(replacement.get(), afterRestart) == LLP::PeerPinResult::Mismatch);
+    REQUIRE_FALSE(error.empty());
+    REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Verified);
+
+    std::filesystem::path pinPath;
+    for(const auto& entry : std::filesystem::directory_iterator(cleanup.path))
+        if(entry.path().filename() != "identity.pem")
+        {
+            REQUIRE(entry.path().extension() == ".pin");
+            REQUIRE(pinPath.empty());
+            pinPath = entry.path();
+        }
+    REQUIRE_FALSE(pinPath.empty());
+    REQUIRE(::chmod(pinPath.c_str(), 0644) == 0);
+    REQUIRE(afterRestart.Status(endpoint, error) == LLP::PeerPinStatus::Error);
+    REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Error);
+    LLP::PeerTLSPins missing(cleanup.path / "missing");
+    REQUIRE(missing.Status(endpoint, error) == LLP::PeerPinStatus::Error);
+
+    REQUIRE(::unlink(pinPath.c_str()) == 0);
+    REQUIRE(CheckPeerStorageFIFO(pinPath, [&] { return afterRestart.Status(endpoint, error); })
+            == LLP::PeerPinStatus::Error);
+    REQUIRE_FALSE(error.empty());
+}
+
+TEST_CASE("Legacy transport is forbidden after a pin or TLS failure", "[socket][tls][peer-pins]")
+{
+    using LLP::MayUseLegacyTransport;
+    using LLP::PeerPinStatus;
+    using LLP::PeerTLSFailure;
+    REQUIRE(MayUseLegacyTransport(PeerPinStatus::Unknown, PeerTLSFailure::EndpointUnavailable, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Pinned, PeerTLSFailure::EndpointUnavailable, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Error, PeerTLSFailure::EndpointUnavailable, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Unknown, PeerTLSFailure::HandshakeFailed, false));
+    REQUIRE_FALSE(MayUseLegacyTransport(PeerPinStatus::Unknown, PeerTLSFailure::EndpointUnavailable, true));
+}
+
+TEST_CASE("Node TLS identity persists across context recreation", "[socket][tls][peer-pins]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    const std::string pattern = config::GetDataDir() + "peer-identity-test-XXXXXX";
+    std::vector<char> directory(pattern.begin(), pattern.end());
+    directory.push_back('\0');
+    REQUIRE(::mkdtemp(directory.data()) != nullptr);
+    struct Cleanup
+    {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            std::error_code error;
+            std::filesystem::remove(path / "identity.pem", error);
+            std::filesystem::remove(path, error);
+        }
+    } cleanup{directory.data()};
+    Context first(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    Context second(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    REQUIRE(first);
+    REQUIRE(second);
+    std::string error;
+    LLP::PeerTLSPins state(cleanup.path);
+    REQUIRE(state.InitializeIdentity(first.get(), error));
+    LLP::PeerTLSPins afterRestart(cleanup.path);
+    REQUIRE(afterRestart.InitializeIdentity(second.get(), error));
+    std::array<unsigned char, EVP_MAX_MD_SIZE> firstDigest{}, secondDigest{};
+    unsigned int firstSize = 0, secondSize = 0;
+    REQUIRE(X509_pubkey_digest(SSL_CTX_get0_certificate(first.get()), EVP_sha256(), firstDigest.data(), &firstSize) == 1);
+    REQUIRE(X509_pubkey_digest(SSL_CTX_get0_certificate(second.get()), EVP_sha256(), secondDigest.data(), &secondSize) == 1);
+    REQUIRE(firstSize == secondSize);
+    REQUIRE(CRYPTO_memcmp(firstDigest.data(), secondDigest.data(), firstSize) == 0);
+    const auto identityPath = cleanup.path / "identity.pem";
+    REQUIRE(::chmod(identityPath.c_str(), 0644) == 0);
+    REQUIRE_FALSE(afterRestart.InitializeIdentity(second.get(), error));
+    REQUIRE_FALSE(error.empty());
+
+    REQUIRE(::unlink(identityPath.c_str()) == 0);
+    REQUIRE_FALSE(CheckPeerStorageFIFO(identityPath,
+        [&] { return afterRestart.InitializeIdentity(second.get(), error); }));
+    REQUIRE_FALSE(error.empty());
+
+    REQUIRE(::unlink(identityPath.c_str()) == 0);
+    using UIMethod = std::unique_ptr<UI_METHOD, decltype(&UI_destroy_method)>;
+    UIMethod ui(UI_create_method("reject-test-prompts"), UI_destroy_method);
+    REQUIRE(ui);
+    static std::atomic<int> prompts{0};
+    prompts = 0;
+    REQUIRE(UI_method_set_opener(ui.get(), [](UI*) { ++prompts; return 1; }) == 0);
+    REQUIRE(UI_method_set_writer(ui.get(), [](UI*, UI_STRING*) { return 1; }) == 0);
+    REQUIRE(UI_method_set_reader(ui.get(), [](UI*, UI_STRING*) { return -1; }) == 0);
+    REQUIRE(UI_method_set_closer(ui.get(), [](UI*) { return 1; }) == 0);
+    struct RestoreUI
+    {
+        const UI_METHOD* previous;
+        ~RestoreUI() { UI_set_default_method(previous); }
+    } restore{UI_get_default_method()};
+    UI_set_default_method(ui.get());
+
+    unsigned char password[] = "test-password";
+    for(const int passwordLength : {0, static_cast<int>(sizeof(password) - 1)})
+    {
+        const int fd = ::open(identityPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        REQUIRE(fd >= 0);
+        using FileBIO = std::unique_ptr<BIO, decltype(&BIO_free)>;
+        FileBIO output(BIO_new_fd(fd, BIO_CLOSE), BIO_free);
+        if(!output)
+            ::close(fd);
+        REQUIRE(output);
+        REQUIRE(PEM_write_bio_X509(output.get(), SSL_CTX_get0_certificate(first.get())) == 1);
+        REQUIRE(PEM_write_bio_PrivateKey(output.get(), SSL_CTX_get0_privatekey(first.get()),
+            EVP_aes_256_cbc(), password, passwordLength, nullptr, nullptr) == 1);
+        REQUIRE(BIO_flush(output.get()) == 1);
+        output.reset();
+
+        REQUIRE_FALSE(afterRestart.InitializeIdentity(second.get(), error));
+        REQUIRE(error == "Encrypted peer identity private keys are not supported");
+        REQUIRE(prompts == 0);
     }
 }
 
