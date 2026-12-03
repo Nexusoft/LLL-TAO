@@ -125,7 +125,7 @@ namespace LLP
                    fConnected = pServer->AddConnection(rAddress, pServer->GetPort(true), true, true);
 
                 /* If SSL connection failed or was not attempted and SSL is not required, attempt on the non-SSL port */
-                if(!fConnected && !pServer->SSLRequired())
+                if(!fConnected && !pServer->SSLRequired() && !pServer->UsesPeerTLS())
                     fConnected = pServer->AddConnection(rAddress, pServer->GetPort(false), false, true);
             }
         }
@@ -135,7 +135,10 @@ namespace LLP
         {
             /* Add nodes and resolve potential DNS lookups. */
             for(const auto& rNode : config::mapMultiArgs["-addnode"])
-                pServer->AddNode(rNode, true);
+                if(pServer->UsesPeerTLS())
+                    pServer->AddConnection(rNode, pServer->GetPort(true), true, true);
+                else
+                    pServer->AddNode(rNode, true);
         }
     }
 

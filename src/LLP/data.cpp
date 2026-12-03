@@ -255,7 +255,8 @@ namespace LLP
 
     /* Establishes a new connection and adds it to current Data Thread and returns the active connection pointer. */
     template <class ProtocolType>
-    bool DataThread<ProtocolType>::NewConnection(const BaseAddress &addr, DDOS_Filter* DDOS, const bool& fSSL, std::shared_ptr<ProtocolType> &pNodeRet)
+    bool DataThread<ProtocolType>::NewConnection(const BaseAddress &addr, DDOS_Filter* DDOS, bool fSSL,
+                                               const std::string& strHost, std::shared_ptr<ProtocolType> &pNodeRet)
     {
         try
         {
@@ -264,11 +265,8 @@ namespace LLP
             if constexpr(std::is_same_v<ProtocolType, TimeNode>)
                 pnode->pAddressManager = pTimeAddressManager;
 
-            /* Set the SSL flag */
-            pnode->SetSSL(fSSL);
-
             /* Attempt to make the connection. */
-            if(!pnode->Connect(addr))
+            if(!ConnectOutgoing(*pnode, addr, fSSL, strHost))
             {
                 delete pnode;
                 return false;

@@ -13,13 +13,12 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <mutex>
 #include <memory>
 #include <string>
 #include <utility>
 
-#ifndef WIN32
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -39,7 +38,7 @@ namespace LLP
 
     class PeerTLSPins
     {
-        std::filesystem::path directory;
+        std::string directory;
         std::mutex mutex;
 
         static std::string Hex(const unsigned char* data, size_t size)
@@ -55,7 +54,7 @@ namespace LLP
             return value;
         }
 
-        bool PathFor(const std::string& endpoint, std::filesystem::path& path, std::string& error) const
+        bool PathFor(const std::string& endpoint, std::string& path, std::string& error) const
         {
             if(endpoint.empty())
             {
@@ -73,7 +72,7 @@ namespace LLP
             return true;
         }
 
-#ifndef WIN32
+#ifndef _WIN32
         int OpenDirectory(std::string& error) const
         {
             const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -103,10 +102,10 @@ namespace LLP
         }
 #endif
 
-        PeerPinStatus Read(const std::filesystem::path& path, std::string& value,
+        PeerPinStatus Read(const std::string& path, std::string& value,
                            size_t limit, std::string& error) const
         {
-#ifdef WIN32
+#ifdef _WIN32
             error = "Peer pin storage is not implemented on Windows";
             return PeerPinStatus::Error;
 #else
@@ -158,9 +157,9 @@ namespace LLP
 #endif
         }
 
-        bool WriteNew(const std::filesystem::path& path, const std::string& value, std::string& error) const
+        bool WriteNew(const std::string& path, const std::string& value, std::string& error) const
         {
-#ifdef WIN32
+#ifdef _WIN32
             error = "Peer identity storage is not implemented on Windows";
             return false;
 #else
@@ -228,7 +227,7 @@ namespace LLP
         }
 
     public:
-        explicit PeerTLSPins(std::filesystem::path path) : directory(std::move(path)) {}
+        explicit PeerTLSPins(std::string path) : directory(std::move(path)) {}
 
         bool InitializeIdentity(SSL_CTX* context, std::string& error)
         {
@@ -245,7 +244,7 @@ namespace LLP
                 std::string data;
                 ~Secret() { if(!data.empty()) OPENSSL_cleanse(data.data(), data.size()); }
             } pem;
-            const std::filesystem::path path("identity.pem");
+            const std::string path("identity.pem");
             const auto status = Read(path, pem.data, 65536, error);
             if(status == PeerPinStatus::Error)
                 return false;
@@ -281,15 +280,17 @@ namespace LLP
                 serialNumber &= static_cast<unsigned long>(LONG_MAX);
                 if(serialNumber == 0)
                     serialNumber = 1;
-                X509_NAME* name = X509_get_subject_name(certificate.get());
+                const std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(
+                    X509_NAME_new(), X509_NAME_free);
                 if(!name || X509_set_version(certificate.get(), 2) != 1
                    || ASN1_INTEGER_set(X509_get_serialNumber(certificate.get()), static_cast<long>(serialNumber)) != 1
                    || !X509_gmtime_adj(X509_getm_notBefore(certificate.get()), -300)
                    || !X509_gmtime_adj(X509_getm_notAfter(certificate.get()), 157680000L)
                    || X509_set_pubkey(certificate.get(), key.get()) != 1
-                   || X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                   || X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
                           reinterpret_cast<const unsigned char*>("Nexus P2P"), -1, -1, 0) != 1
-                   || X509_set_issuer_name(certificate.get(), name) != 1
+                   || X509_set_subject_name(certificate.get(), name.get()) != 1
+                   || X509_set_issuer_name(certificate.get(), name.get()) != 1
                    || X509_sign(certificate.get(), key.get(), EVP_sha256()) <= 0
                    || PEM_write_bio_X509(output.get(), certificate.get()) != 1
                    || PEM_write_bio_PrivateKey(output.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1)
@@ -350,7 +351,7 @@ namespace LLP
         {
             std::lock_guard<std::mutex> lock(mutex);
             error.clear();
-            std::filesystem::path path;
+            std::string path;
             std::string pin;
             if(!PathFor(endpoint, path, error))
                 return PeerPinStatus::Error;
@@ -391,7 +392,7 @@ namespace LLP
                 return PeerPinResult::Error;
             }
 
-            std::filesystem::path path;
+            std::string path;
             if(!PathFor(endpoint, path, error))
                 return PeerPinResult::Error;
             const std::string observed = Hex(digest.data(), size);

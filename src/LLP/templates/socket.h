@@ -42,6 +42,7 @@ namespace LLP
      **/
     class Socket : public pollfd
     {
+        friend class PeerTLS;
 
         /** Mutex for thread synchronization. **/
         mutable std::recursive_mutex SOCKET_MUTEX;

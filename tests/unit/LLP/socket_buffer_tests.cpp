@@ -440,8 +440,8 @@ TEST_CASE("TLS peer pins persist and reject changed identities", "[socket][tls][
     REQUIRE(replacement);
     SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
     const std::string endpoint = "127.0.0.1:19000";
-    LLP::PeerTLSPins pins(cleanup.path);
-    LLP::PeerTLSPins otherIdentity(otherCleanup.path);
+    LLP::PeerTLSPins pins(cleanup.path.string());
+    LLP::PeerTLSPins otherIdentity(otherCleanup.path.string());
     std::string error;
     REQUIRE(pins.InitializeIdentity(server.get(), error));
     REQUIRE(otherIdentity.InitializeIdentity(replacement.get(), error));
@@ -470,7 +470,7 @@ TEST_CASE("TLS peer pins persist and reject changed identities", "[socket][tls][
 
     REQUIRE(verify(server.get(), pins) == LLP::PeerPinResult::FirstContact);
     REQUIRE(pins.Status(endpoint, error) == LLP::PeerPinStatus::Pinned);
-    LLP::PeerTLSPins afterRestart(cleanup.path);
+    LLP::PeerTLSPins afterRestart(cleanup.path.string());
     REQUIRE(afterRestart.InitializeIdentity(restarted.get(), error));
     REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Verified);
     REQUIRE(verify(replacement.get(), afterRestart) == LLP::PeerPinResult::Mismatch);
@@ -489,7 +489,7 @@ TEST_CASE("TLS peer pins persist and reject changed identities", "[socket][tls][
     REQUIRE(::chmod(pinPath.c_str(), 0644) == 0);
     REQUIRE(afterRestart.Status(endpoint, error) == LLP::PeerPinStatus::Error);
     REQUIRE(verify(restarted.get(), afterRestart) == LLP::PeerPinResult::Error);
-    LLP::PeerTLSPins missing(cleanup.path / "missing");
+    LLP::PeerTLSPins missing((cleanup.path / "missing").string());
     REQUIRE(missing.Status(endpoint, error) == LLP::PeerPinStatus::Error);
 
     REQUIRE(::unlink(pinPath.c_str()) == 0);
@@ -532,9 +532,9 @@ TEST_CASE("Node TLS identity persists across context recreation", "[socket][tls]
     REQUIRE(first);
     REQUIRE(second);
     std::string error;
-    LLP::PeerTLSPins state(cleanup.path);
+    LLP::PeerTLSPins state(cleanup.path.string());
     REQUIRE(state.InitializeIdentity(first.get(), error));
-    LLP::PeerTLSPins afterRestart(cleanup.path);
+    LLP::PeerTLSPins afterRestart(cleanup.path.string());
     REQUIRE(afterRestart.InitializeIdentity(second.get(), error));
     std::array<unsigned char, EVP_MAX_MD_SIZE> firstDigest{}, secondDigest{};
     unsigned int firstSize = 0, secondSize = 0;

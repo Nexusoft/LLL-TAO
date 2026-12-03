@@ -693,6 +693,16 @@ sslrequired=1
 
 ---
 
+### `p2ptls` (experimental)
+
+Enable the POSIX Tritium TLS pilot with `p2ptls=1`. Both pilot modes require
+TLS for outgoing Tritium connections. Set `p2ptlsrequired=1` to also close
+the legacy plaintext listener. `p2ptlslocal=1` binds the pilot listeners only
+to loopback. These settings are independent of mining and API TLS.
+
+See the [pilot runbook](../current/node/p2p-tls-integration-plan.md) for port
+mapping, pinning and the limitations of compatibility mode.
+
 ### `sslcert`
 
 **Type:** String (file path)  
