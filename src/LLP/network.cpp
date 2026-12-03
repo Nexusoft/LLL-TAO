@@ -77,12 +77,30 @@ namespace LLP
         SSL_load_error_strings();
         OpenSSL_add_ssl_algorithms();
 
-        /* Create the global network SSL object.  NOTE we only support TLS 1.0 and greater, not previous versions of SSL */
+        /* Set an explicit floor instead of inheriting the OpenSSL build's defaults. */
         #if defined(IPHONE) || defined(ANDROID)
             pSSL_CTX = SSL_CTX_new(SSLv23_method());
         #else
             pSSL_CTX = SSL_CTX_new(TLS_method());
         #endif
+        if(!pSSL_CTX)
+            return debug::error(FUNCTION, "Could not create the LLP TLS context");
+
+        #if defined(SSL_CTX_set_min_proto_version) && defined(SSL_CTX_get_min_proto_version)
+        const int nConfiguredMin = SSL_CTX_get_min_proto_version(pSSL_CTX);
+        const bool fFloorSet = nConfiguredMin >= TLS1_2_VERSION
+            || SSL_CTX_set_min_proto_version(pSSL_CTX, TLS1_2_VERSION) == 1;
+        #else
+        const auto nDisabled = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1;
+        const bool fFloorSet = (SSL_CTX_set_options(pSSL_CTX, nDisabled) & nDisabled) == nDisabled;
+        #endif
+
+        if(!fFloorSet)
+        {
+            SSL_CTX_free(pSSL_CTX);
+            pSSL_CTX = nullptr;
+            return debug::error(FUNCTION, "Could not require TLS 1.2 or newer for LLP");
+        }
 
         /* Set the verification callback to always true. */
         SSL_CTX_set_verify(pSSL_CTX, SSL_VERIFY_PEER, LLC::always_true_callback);
