@@ -13,6 +13,8 @@ enforce downgrade protection. First-contact pins establish continuity, not
 proof of an operator's identity; the initial connection can be intercepted.
 On POSIX, the helper rejects non-regular storage files and atomically publishes
 new owner-only identities and pins without overwriting existing entries.
+Identity files use unencrypted private keys; encrypted keys are rejected without
+prompting for a password.
 Live discovery, pin lifecycle and key rotation, Windows storage, transport
 integration, and end-to-end testing are still required before deployment.
 

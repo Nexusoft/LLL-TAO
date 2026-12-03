@@ -320,7 +320,18 @@ namespace LLP
                 return false;
             }
             Certificate certificate(PEM_read_bio_X509(input.get(), nullptr, nullptr, nullptr), X509_free);
-            Key key(PEM_read_bio_PrivateKey(input.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+            bool passwordRequested = false;
+            Key key(PEM_read_bio_PrivateKey(input.get(), nullptr,
+                [](char*, int, int, void* data)
+                {
+                    *static_cast<bool*>(data) = true;
+                    return -1;
+                }, &passwordRequested), EVP_PKEY_free);
+            if(passwordRequested)
+            {
+                error = "Encrypted peer identity private keys are not supported";
+                return false;
+            }
             if(!certificate || !key || X509_check_private_key(certificate.get(), key.get()) != 1
                || X509_verify(certificate.get(), key.get()) != 1
                || X509_cmp_current_time(X509_get0_notBefore(certificate.get())) >= 0

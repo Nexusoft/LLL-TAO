@@ -31,6 +31,7 @@ ________________________________________________________________________________
 #include <Util/include/runtime.h>
 
 #include <openssl/ssl.h>
+#include <openssl/ui.h>
 #include <future>
 #include <memory>
 #include <vector>
@@ -550,6 +551,44 @@ TEST_CASE("Node TLS identity persists across context recreation", "[socket][tls]
     REQUIRE_FALSE(CheckPeerStorageFIFO(identityPath,
         [&] { return afterRestart.InitializeIdentity(second.get(), error); }));
     REQUIRE_FALSE(error.empty());
+
+    REQUIRE(::unlink(identityPath.c_str()) == 0);
+    using UIMethod = std::unique_ptr<UI_METHOD, decltype(&UI_destroy_method)>;
+    UIMethod ui(UI_create_method("reject-test-prompts"), UI_destroy_method);
+    REQUIRE(ui);
+    static std::atomic<int> prompts{0};
+    prompts = 0;
+    REQUIRE(UI_method_set_opener(ui.get(), [](UI*) { ++prompts; return 1; }) == 0);
+    REQUIRE(UI_method_set_writer(ui.get(), [](UI*, UI_STRING*) { return 1; }) == 0);
+    REQUIRE(UI_method_set_reader(ui.get(), [](UI*, UI_STRING*) { return -1; }) == 0);
+    REQUIRE(UI_method_set_closer(ui.get(), [](UI*) { return 1; }) == 0);
+    struct RestoreUI
+    {
+        const UI_METHOD* previous;
+        ~RestoreUI() { UI_set_default_method(previous); }
+    } restore{UI_get_default_method()};
+    UI_set_default_method(ui.get());
+
+    unsigned char password[] = "test-password";
+    for(const int passwordLength : {0, static_cast<int>(sizeof(password) - 1)})
+    {
+        const int fd = ::open(identityPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        REQUIRE(fd >= 0);
+        using FileBIO = std::unique_ptr<BIO, decltype(&BIO_free)>;
+        FileBIO output(BIO_new_fd(fd, BIO_CLOSE), BIO_free);
+        if(!output)
+            ::close(fd);
+        REQUIRE(output);
+        REQUIRE(PEM_write_bio_X509(output.get(), SSL_CTX_get0_certificate(first.get())) == 1);
+        REQUIRE(PEM_write_bio_PrivateKey(output.get(), SSL_CTX_get0_privatekey(first.get()),
+            EVP_aes_256_cbc(), password, passwordLength, nullptr, nullptr) == 1);
+        REQUIRE(BIO_flush(output.get()) == 1);
+        output.reset();
+
+        REQUIRE_FALSE(afterRestart.InitializeIdentity(second.get(), error));
+        REQUIRE(error == "Encrypted peer identity private keys are not supported");
+        REQUIRE(prompts == 0);
+    }
 }
 
 #ifdef __linux__
