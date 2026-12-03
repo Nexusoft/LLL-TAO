@@ -49,6 +49,10 @@ make -j 4 -f makefile.cli
 sudo cp nexus /usr/bin 
 
 ```
+
+For a non-system Berkeley DB installation, pass `BDB_INCLUDE_PATH` and
+`BDB_LIB_PATH` to `make`. Shared libraries must also be discoverable at
+runtime, for example through `LD_LIBRARY_PATH`.
 <br />
 
 ### `Optional daemon configuration file`
