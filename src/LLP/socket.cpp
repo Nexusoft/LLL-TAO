@@ -13,6 +13,8 @@ ________________________________________________________________________________
 
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdio.h>
 
@@ -36,6 +38,17 @@ namespace LLP
 {
     namespace
     {
+        constexpr auto TLS_HANDSHAKE_TIMEOUT = std::chrono::seconds(5);
+
+        int TLSHandshakePollTimeout(const std::chrono::steady_clock::time_point& deadline)
+        {
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if(remaining <= std::chrono::steady_clock::duration::zero())
+                return 0;
+            return static_cast<int>(std::min(std::chrono::ceil<std::chrono::milliseconds>(remaining),
+                                             std::chrono::milliseconds(100)).count());
+        }
+
         std::string SocketErrorMessage(const int32_t nCode)
         {
         #ifdef WIN32
@@ -213,8 +226,9 @@ namespace LLP
             /* Track our accept status. */
             int32_t nStatus = 0; //set to poll timeout
 
-            /* Loop until success or timeout (50 max cycles for 5 seconds). */
-            for(uint32_t nSeconds = 0; nSeconds < 50 && !config::fShutdown.load() && nStatus == 0; ++nSeconds)
+            const auto deadline = std::chrono::steady_clock::now() + TLS_HANDSHAKE_TIMEOUT;
+            while(!config::fShutdown.load() && nStatus == 0
+                  && std::chrono::steady_clock::now() < deadline)
             {
                 /* Attempt to accept incoming SSL. */
                 ClearTLSErrorState();
@@ -262,10 +276,11 @@ namespace LLP
                 /* We want to poll the socket while we are waiting for non-blocking state or a timeout */
                 if(nStatus == 0)
                 {
+                    const int nPollTimeout = TLSHandshakePollTimeout(deadline);
 #ifdef WIN32
-                    const int32_t nPoll = WSAPoll(&fds[0], 1, 100);
+                    const int32_t nPoll = WSAPoll(&fds[0], 1, nPollTimeout);
 #else
-                    const int32_t nPoll = poll(&fds[0], 1, 100);
+                    const int32_t nPoll = poll(&fds[0], 1, nPollTimeout);
 #endif
 
                     /* Check poll for errors. */
@@ -564,8 +579,9 @@ namespace LLP
             /* Only SSL_connect returning 1 completes the handshake; poll is readiness only. */
             int32_t nStatus = 0; //set to poll timeout
 
-            /* Loop until success or timeout (50 max cycles for 5 seconds). */
-            for(uint32_t nSeconds = 0; nSeconds < 50 && !config::fShutdown.load() && nStatus == 0; ++nSeconds)
+            const auto deadline = std::chrono::steady_clock::now() + TLS_HANDSHAKE_TIMEOUT;
+            while(!config::fShutdown.load() && nStatus == 0
+                  && std::chrono::steady_clock::now() < deadline)
             {
                 /* Attempt the outgoing SSL handshake. */
                 ClearTLSErrorState();
@@ -611,10 +627,11 @@ namespace LLP
                 /* We want to poll the socket while we are waiting for non-blocking state or a timeout */
                 if(nStatus == 0)
                 {
+                    const int nPollTimeout = TLSHandshakePollTimeout(deadline);
 #ifdef WIN32
-                    const int32_t nPoll = WSAPoll(&fds[0], 1, 100);
+                    const int32_t nPoll = WSAPoll(&fds[0], 1, nPollTimeout);
 #else
-                    const int32_t nPoll = poll(&fds[0], 1, 100);
+                    const int32_t nPoll = poll(&fds[0], 1, nPollTimeout);
 #endif
 
                     /* Check poll for errors. */
