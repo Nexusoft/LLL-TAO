@@ -723,7 +723,7 @@ namespace LLP
 
         bool HasPartialPacket() const
         {
-            return !vIncomingHeader.empty() || (!INCOMING.IsNull() && !PacketComplete());
+            return !vIncomingHeader.empty() || BaseConnection<MessagePacket>::HasPartialPacket();
         }
 
 

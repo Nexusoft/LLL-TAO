@@ -19,6 +19,8 @@ ________________________________________________________________________________
 #include <LLP/templates/data.h>
 #include <LLP/types/miner.h>
 #include <LLP/types/stateless_miner_connection.h>
+#include <LLP/types/time.h>
+#include <LLP/include/falcon_constants.h>
 #include <LLP/include/mining_tls.h>
 #include <LLP/include/peer_tls_pins.h>
 #include <LLC/include/x509_cert.h>
@@ -45,6 +47,7 @@ ________________________________________________________________________________
 #ifndef WIN32
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -80,6 +83,24 @@ namespace
 
 namespace
 {
+    void CountTLSHandshakeReads(SSL_CTX* context, std::atomic<unsigned>& reads)
+    {
+        SSL_CTX_set_app_data(context, &reads);
+        SSL_CTX_set_info_callback(context, [](const SSL* ssl, int where, int) {
+            if(where & SSL_CB_HANDSHAKE_START)
+            {
+                BIO* bio = SSL_get_rbio(ssl);
+                BIO_set_callback_arg(bio, static_cast<char*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl))));
+                BIO_set_callback_ex(bio, [](BIO* b, int operation, const char*, size_t, int, long,
+                                             int result, size_t* processed) -> long {
+                    if(operation == (BIO_CB_READ | BIO_CB_RETURN) && result > 0 && *processed > 0)
+                        ++*reinterpret_cast<std::atomic<unsigned>*>(BIO_get_callback_arg(b));
+                    return result;
+                });
+            }
+        });
+    }
+
     template <class ConnectionType>
     class TestFrameConnection : public ConnectionType
     {
@@ -498,6 +519,109 @@ TEST_CASE("Node TLS identity persists across context recreation", "[socket][tls]
 #ifdef __linux__
 namespace
 {
+    struct DataThreadTestState
+    {
+        std::atomic<int> processed{0};
+        std::atomic<int> disconnectReason{-1};
+    };
+
+    class TestTimeConnection : public LLP::TimeNode
+    {
+        DataThreadTestState& state;
+
+    public:
+        TestTimeConnection(const LLP::Socket& socket, DataThreadTestState& stateIn)
+        : TimeNode(socket, nullptr, false), state(stateIn) {}
+
+        bool IsTimeoutExempt() const override { return true; }
+
+        void Event(uint8_t event, uint32_t reason = 0) override
+        {
+            if(event == LLP::EVENTS::DISCONNECT)
+                state.disconnectReason.store(static_cast<int>(reason));
+        }
+
+        bool ProcessPacket() override
+        {
+            ++state.processed;
+            return true;
+        }
+    };
+
+    template <class Protocol>
+    std::weak_ptr<Protocol> InstallTestConnection(LLP::DataThread<Protocol>& thread,
+        std::shared_ptr<Protocol> connection)
+    {
+        connection->fCONNECTED.store(true);
+        connection->nDataThread = thread.ID;
+        connection->nDataIndex = 0;
+        connection->FLUSH_CONDITION = &thread.FLUSH_CONDITION;
+        connection->FLUSH_CONDITION_MUTEX = &thread.FLUSH_CONDITION_MUTEX;
+        std::weak_ptr<Protocol> weak = connection;
+        {
+            std::scoped_lock lock(thread.DATA_CONDITION_MUTEX);
+            thread.CONNECTIONS->push_back(connection);
+            if(thread.m_nEpollFd >= 0)
+            {
+                epoll_event event{};
+                event.events = EPOLLIN | EPOLLHUP | EPOLLERR;
+                event.data.u32 = 0;
+                REQUIRE(epoll_ctl(thread.m_nEpollFd, EPOLL_CTL_ADD, connection->fd, &event) == 0);
+            }
+            ++thread.nIncoming;
+        }
+        thread.CONDITION.notify_all();
+        return weak;
+    }
+
+    template <class Predicate>
+    bool WaitUntil(Predicate predicate)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while(!predicate() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return predicate();
+    }
+
+    template <class Protocol>
+    void CheckHangupDrainsFrames(bool withFrames)
+    {
+        int fds[2] = {-1, -1};
+        REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        const std::vector<uint8_t> frame{253, 0, 0, 0, 0};
+        if(withFrames)
+        {
+            REQUIRE(send(fds[0], frame.data(), frame.size(), 0) == static_cast<ssize_t>(frame.size()));
+            REQUIRE(send(fds[0], frame.data(), frame.size(), 0) == static_cast<ssize_t>(frame.size()));
+        }
+        REQUIRE(close(fds[0]) == 0);
+        pollfd poller{fds[1], POLLIN, 0};
+        REQUIRE(poll(&poller, 1, 0) == 1);
+        REQUIRE((poller.revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP));
+
+        DataThreadTestState state;
+        LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345));
+        LLP::DataThread<Protocol> thread(999, false, 0, 0, 60, true);
+        const auto before = Protocol::REQUESTS.load();
+        std::shared_ptr<Protocol> connection;
+        if constexpr(std::is_same_v<Protocol, LLP::TimeNode>)
+            connection = std::make_shared<TestTimeConnection>(accepted, state);
+        else
+        {
+            connection = std::make_shared<LLP::Miner>(accepted, nullptr, false);
+            connection->SetAuthenticatedForTests(true);
+        }
+        auto weak = InstallTestConnection(thread, connection);
+        connection.reset();
+        REQUIRE(WaitUntil([&] { return weak.expired(); }));
+        REQUIRE(Protocol::REQUESTS.load() == before + (withFrames ? 2 : 0));
+        if constexpr(std::is_same_v<Protocol, LLP::TimeNode>)
+        {
+            REQUIRE(state.disconnectReason.load() == LLP::DISCONNECT::PEER);
+            REQUIRE(state.processed.load() == (withFrames ? 2 : 0));
+        }
+    }
+
     template <class MinerType>
     void CheckTLSMiningEpoll(const std::vector<uint8_t>& frame)
     {
@@ -543,11 +667,130 @@ namespace
     }
 }
 
+TEST_CASE("Hung-up connections drain frames and then disconnect", "[socket][poll][epoll][hangup]")
+{
+    SECTION("portable poll without data") { CheckHangupDrainsFrames<LLP::TimeNode>(false); }
+    SECTION("portable poll with data") { CheckHangupDrainsFrames<LLP::TimeNode>(true); }
+    SECTION("mining epoll without data") { CheckHangupDrainsFrames<LLP::Miner>(false); }
+}
+
+TEST_CASE("Portable poll drains TLS frames before handling hangup", "[socket][tls][poll][hangup]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    REQUIRE(SSL_CTX_set_max_proto_version(server.get(), TLS1_2_VERSION) == 1);
+    REQUIRE(SSL_CTX_set_max_proto_version(client.get(), TLS1_2_VERSION) == 1);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+    LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345), true, server.get());
+    REQUIRE(handshake.get() == 1);
+    REQUIRE(accepted.IsSSL());
+
+    const std::vector<uint8_t> batch{253, 0, 0, 0, 0, 253, 0, 0, 0, 0};
+    REQUIRE(SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size())) == static_cast<int>(batch.size()));
+    REQUIRE(close(fds[0]) == 0);
+    pollfd poller{fds[1], POLLIN, 0};
+    REQUIRE(poll(&poller, 1, 0) == 1);
+    REQUIRE((poller.revents & POLLERR) == 0);
+    REQUIRE(accepted.Available() > 0);
+
+    DataThreadTestState state;
+    LLP::DataThread<LLP::TimeNode> thread(999, false, 0, 0, 60);
+    auto connection = std::make_shared<TestTimeConnection>(accepted, state);
+    auto weak = InstallTestConnection<LLP::TimeNode>(thread, connection);
+    connection.reset();
+    REQUIRE(WaitUntil([&] { return weak.expired(); }));
+    REQUIRE(state.disconnectReason.load() == LLP::DISCONNECT::PEER);
+    REQUIRE(state.processed.load() == 2);
+}
+
+TEST_CASE("Mining epoll releases stale TLS work after the last connection", "[socket][tls][epoll]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    auto handshake = std::async(std::launch::async, [&] { return SSL_connect(ssl.get()); });
+    LLP::Socket accepted(fds[1], LLP::BaseAddress("127.0.0.1", 12345), true, server.get());
+    REQUIRE(handshake.get() == 1);
+    REQUIRE(accepted.IsSSL());
+
+    LLP::DataThread<LLP::Miner> thread(999, false, 0, 0, 60, true);
+    REQUIRE(thread.m_nEpollFd >= 0);
+    auto connection = std::make_shared<LLP::Miner>(accepted, nullptr, false);
+    auto weak = InstallTestConnection(thread, connection);
+    const auto before = LLP::Miner::REQUESTS.load();
+    const std::vector<uint8_t> status{219, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0};
+    const timeval readTimeout{3, 0};
+    REQUIRE(setsockopt(fds[0], SOL_SOCKET, SO_RCVTIMEO, &readTimeout, sizeof(readTimeout)) == 0);
+    REQUIRE(SSL_write(ssl.get(), status.data(), static_cast<int>(status.size())) == static_cast<int>(status.size()));
+    pollfd poller{fds[0], POLLIN, 0};
+    REQUIRE(poll(&poller, 1, 3000) == 1);
+    uint8_t response[256];
+    REQUIRE(SSL_read(ssl.get(), response, sizeof(response)) > 0);
+
+    std::vector<uint8_t> batch(status);
+    batch.insert(batch.end(), status.begin(), status.end());
+    const uint32_t authSize = LLP::FalconConstants::MINER_AUTH_INIT_MIN;
+    batch.insert(batch.end(), {207, static_cast<uint8_t>(authSize >> 24),
+        static_cast<uint8_t>(authSize >> 16), static_cast<uint8_t>(authSize >> 8),
+        static_cast<uint8_t>(authSize)});
+    batch.resize(batch.size() + authSize, 0);
+    struct VerboseGuard
+    {
+        int32_t previous = config::nVerbose.exchange(1);
+        ~VerboseGuard() { config::nVerbose.store(previous); }
+    } verboseGuard;
+    const uint64_t bytesBefore = connection->ReceivedBytes();
+    /* Pause at the first header log while another TLS record makes epoll ready.
+     * The next batch then contains both kernel and synthetic events. */
+    std::unique_lock<std::mutex> logLock(debug::DEBUG_MUTEX);
+    const int batchWritten = SSL_write(ssl.get(), batch.data(), static_cast<int>(batch.size()));
+    const bool entered = WaitUntil([&] { return connection->ReceivedBytes() >= bytesBefore + 5; });
+    const uint8_t more = 219;
+    const int written = entered ? SSL_write(ssl.get(), &more, 1) : 0;
+    logLock.unlock();
+    connection.reset();
+    REQUIRE(batchWritten == static_cast<int>(batch.size()));
+    REQUIRE(entered);
+    REQUIRE(written == 1);
+    REQUIRE(WaitUntil([&] { return weak.expired(); }));
+    REQUIRE(LLP::Miner::REQUESTS.load() == before + 4);
+    close(fds[0]);
+}
+
 TEST_CASE("Mining epoll drains multiple frames from a TLS record", "[socket][tls][epoll]")
 {
     SECTION("legacy lane")
     {
         CheckTLSMiningEpoll<LLP::Miner>({253, 0, 0, 0, 0});
+    }
+    SECTION("legacy session status")
+    {
+        CheckTLSMiningEpoll<LLP::Miner>({219, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0});
     }
     SECTION("stateless lane")
     {
@@ -587,6 +830,246 @@ TEST_CASE("TLS accept waits for a complete handshake", "[socket][tls]")
     close(fds[0]);
     REQUIRE(result == 1);
     REQUIRE(success);
+}
+
+TEST_CASE("TLS accept handles many fragmented handshake reads", "[socket][tls][handshake]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Client = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+
+    std::atomic<unsigned> reads{0};
+    CountTLSHandshakeReads(server.get(), reads);
+
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    Client ssl(SSL_new(client.get()), SSL_free);
+    REQUIRE(ssl);
+    REQUIRE(SSL_set_fd(ssl.get(), fds[0]) == 1);
+    BIO* outgoing = BIO_new(BIO_s_mem());
+    REQUIRE(outgoing);
+    SSL_set0_wbio(ssl.get(), outgoing);
+    const int flags = fcntl(fds[0], F_GETFL, 0);
+    REQUIRE(flags >= 0);
+    REQUIRE(fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) == 0);
+    const int initial = SSL_connect(ssl.get());
+    REQUIRE(initial <= 0);
+    REQUIRE(SSL_get_error(ssl.get(), initial) == SSL_ERROR_WANT_READ);
+    REQUIRE(fcntl(fds[0], F_SETFL, flags) == 0);
+    std::vector<uint8_t> hello(BIO_ctrl_pending(outgoing));
+    constexpr size_t fragments = 80;
+    REQUIRE(hello.size() > fragments);
+    REQUIRE(BIO_read(outgoing, hello.data(), static_cast<int>(hello.size())) == static_cast<int>(hello.size()));
+    BIO* socketBIO = BIO_new_socket(fds[0], BIO_NOCLOSE);
+    REQUIRE(socketBIO);
+    SSL_set0_wbio(ssl.get(), socketBIO);
+    const timeval readTimeout{3, 0};
+    REQUIRE(setsockopt(fds[0], SOL_SOCKET, SO_RCVTIMEO, &readTimeout, sizeof(readTimeout)) == 0);
+
+    auto accepted = std::async(std::launch::async, [&] {
+        LLP::Socket sock(fds[1], LLP::BaseAddress(), true, server.get());
+        const bool ok = sock.IsSSL() && !sock.Errors();
+        sock.Close();
+        return ok;
+    });
+    bool delivered = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for(size_t i = 0; i < fragments; ++i)
+    {
+        const unsigned before = reads.load();
+        if(send(fds[0], &hello[i], 1, MSG_NOSIGNAL) != 1)
+        {
+            delivered = false;
+            break;
+        }
+        while(reads.load() == before && std::chrono::steady_clock::now() < deadline
+              && accepted.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(reads.load() == before)
+        {
+            delivered = false;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    int result = 0;
+    if(delivered && send(fds[0], hello.data() + fragments, hello.size() - fragments, MSG_NOSIGNAL)
+                    == static_cast<ssize_t>(hello.size() - fragments))
+        result = SSL_connect(ssl.get());
+    else
+        shutdown(fds[0], SHUT_RDWR);
+    const bool success = accepted.get();
+    close(fds[0]);
+    REQUIRE(delivered);
+    REQUIRE(reads.load() >= fragments);
+    REQUIRE(result == 1);
+    REQUIRE(success);
+}
+
+TEST_CASE("TLS connect handles many fragmented handshake reads", "[socket][tls][handshake]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Server = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    Context client(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    REQUIRE(server);
+    REQUIRE(client);
+    LLC::X509Cert certificate;
+    REQUIRE(certificate.GenerateRSA("localhost"));
+    REQUIRE(certificate.Init_SSL(server.get()));
+    SSL_CTX_set_verify(client.get(), SSL_VERIFY_NONE, nullptr);
+    std::atomic<unsigned> reads{0};
+    CountTLSHandshakeReads(client.get(), reads);
+
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(listener >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    REQUIRE(listen(listener, 1) == 0);
+    socklen_t addressSize = sizeof(address);
+    REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &addressSize) == 0);
+    LLP::Socket outgoing;
+    outgoing.SetSSL(true, client.get());
+    auto connected = std::async(std::launch::async, [&] {
+        return outgoing.Attempt(LLP::BaseAddress("127.0.0.1", ntohs(address.sin_port)), 2000);
+    });
+
+    pollfd listenerPoll{listener, POLLIN, 0};
+    const int ready = poll(&listenerPoll, 1, 3000);
+    const int peer = ready > 0 ? accept(listener, nullptr, nullptr) : -1;
+    bool delivered = peer >= 0;
+    int result = 0;
+    if(delivered)
+    {
+        const int flags = fcntl(peer, F_GETFL, 0);
+        delivered = flags >= 0 && fcntl(peer, F_SETFL, flags | O_NONBLOCK) == 0;
+    }
+    Server ssl(SSL_new(server.get()), SSL_free);
+    if(delivered)
+        delivered = ssl && SSL_set_fd(ssl.get(), peer) == 1;
+    BIO* flight = delivered ? BIO_new(BIO_s_mem()) : nullptr;
+    if(delivered)
+        delivered = flight != nullptr;
+    if(delivered)
+    {
+        SSL_set0_wbio(ssl.get(), flight);
+        SSL_set_accept_state(ssl.get());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while(BIO_ctrl_pending(flight) == 0 && std::chrono::steady_clock::now() < deadline)
+        {
+            result = SSL_accept(ssl.get());
+            if(result <= 0 && SSL_get_error(ssl.get(), result) != SSL_ERROR_WANT_READ)
+                break;
+            pollfd peerPoll{peer, POLLIN, 0};
+            poll(&peerPoll, 1, 10);
+        }
+        std::vector<uint8_t> bytes(BIO_ctrl_pending(flight));
+        constexpr size_t fragments = 80;
+        delivered = bytes.size() > fragments
+            && BIO_read(flight, bytes.data(), static_cast<int>(bytes.size())) == static_cast<int>(bytes.size());
+        BIO* socketBIO = BIO_new_socket(peer, BIO_NOCLOSE);
+        if(!socketBIO)
+            delivered = false;
+        else
+            SSL_set0_wbio(ssl.get(), socketBIO);
+
+        for(size_t i = 0; delivered && i < fragments; ++i)
+        {
+            const unsigned before = reads.load();
+            if(send(peer, &bytes[i], 1, MSG_NOSIGNAL) != 1)
+            {
+                delivered = false;
+                break;
+            }
+            while(reads.load() == before && std::chrono::steady_clock::now() < deadline
+                  && connected.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(reads.load() == before)
+                delivered = false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if(delivered)
+            delivered = send(peer, bytes.data() + fragments, bytes.size() - fragments, MSG_NOSIGNAL)
+                == static_cast<ssize_t>(bytes.size() - fragments);
+        while(delivered && std::chrono::steady_clock::now() < deadline)
+        {
+            result = SSL_accept(ssl.get());
+            if(result == 1)
+                break;
+            const int error = SSL_get_error(ssl.get(), result);
+            if(error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+                break;
+            pollfd peerPoll{peer, static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
+            poll(&peerPoll, 1, 10);
+        }
+    }
+    if(peer >= 0 && (!delivered || result != 1))
+        shutdown(peer, SHUT_RDWR);
+    const bool success = connected.get();
+    outgoing.Close();
+    if(peer >= 0)
+        close(peer);
+    close(listener);
+    REQUIRE(delivered);
+    REQUIRE(reads.load() >= 80);
+    REQUIRE(result == 1);
+    REQUIRE(success);
+}
+
+TEST_CASE("TLS accept enforces the handshake deadline", "[socket][tls][handshake]")
+{
+    using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    Context server(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    REQUIRE(server);
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    bool sendFragments = false;
+    SECTION("no input") {}
+    SECTION("continuous fragmented input") { sendFragments = true; }
+    std::atomic<bool> stop{false};
+    auto sender = std::async(std::launch::async, [&] {
+        unsigned fragments = 0;
+        if(sendFragments)
+        {
+            const uint8_t header[]{0x16, 0x03, 0x03, 0x10, 0x00};
+            if(send(fds[0], header, sizeof(header), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(header)))
+                return fragments;
+            const uint8_t byte = 0;
+            while(!stop.load())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                if(stop.load() || send(fds[0], &byte, 1, MSG_NOSIGNAL) != 1)
+                    break;
+                ++fragments;
+            }
+        }
+        return fragments;
+    });
+    const auto start = std::chrono::steady_clock::now();
+    LLP::Socket accepted(fds[1], LLP::BaseAddress(), true, server.get());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    stop.store(true);
+    const unsigned fragments = sender.get();
+    const bool established = accepted.IsSSL();
+    const bool failed = accepted.Errors();
+    accepted.Close();
+    close(fds[0]);
+    REQUIRE_FALSE(established);
+    REQUIRE(failed);
+    REQUIRE(elapsed >= std::chrono::milliseconds(4900));
+    REQUIRE(elapsed < std::chrono::seconds(8));
+    if(sendFragments)
+        REQUIRE(fragments > 50);
 }
 
 /*  Helper: create a connected socketpair and wrap the write-end in a TestSocket.
