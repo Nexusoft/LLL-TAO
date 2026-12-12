@@ -1,0 +1,56 @@
+#
+# Example Windows localhost node configuration for running nexus.exe with
+# NexusMiner.exe on the same machine.
+#
+# Copy this file to:
+#   %APPDATA%\Nexus\nexus.conf
+#
+
+# Keep the Windows portable release in the foreground by default.
+daemon=0
+
+###############################################################################
+# REQUIRED SECURITY STEP
+# This file is packaged as nexus.conf.example and is not loaded by nexus.exe
+# unless you copy it to the Windows config directory.
+# Do not start the node from this example, and do not expose it to any network,
+# until every REPLACE_WITH_* credential placeholder below has been replaced.
+###############################################################################
+rpcuser=REPLACE_WITH_SECURE_RANDOM_RPC_USER
+rpcpassword=REPLACE_WITH_SECURE_RANDOM_RPC_PASSWORD
+apiuser=REPLACE_WITH_SECURE_RANDOM_API_USER
+apipassword=REPLACE_WITH_SECURE_RANDOM_API_PASSWORD
+
+# These settings control P2P, not mining access.
+listen=1
+maxconnections=16
+
+# Explicit localhost entries retained for reference; loopback is already allowed.
+llpallowip=127.0.0.1:9323
+llpallowip=127.0.0.1:8323
+
+# Historical VPN entries, retained for reference only. NODE5 matches the
+# peer's source IPv4 address, not a bind address; 0.0.0.0 is not a wildcard.
+#llpallowip=0.0.0.0:9323
+#llpallowip=0.0.0.0:8323
+# For remote miners use their actual VPN source IP and a port-scoped entry.
+# Do not expose the mining ports to untrusted networks.
+mining=1
+miningport=9323
+legacyminingport=8323
+# Retained for transition reference; NODE5 has no known reader for this flag.
+falcon=1
+
+# Tune for local PRIME CPU mining tests.
+miningthreads=4
+miningstatelesstimeout=300
+mininglegacytimeout=300
+
+# Optional local diagnostics.
+verbose=2
+
+# For unattended mining against an existing sigchain, uncomment and fill in:
+#autologin=1
+#username=ENTER_SIGCHAIN_USER_BEFORE_USE
+#password=ENTER_SIGCHAIN_PASSWORD_BEFORE_USE
+#pin=ENTER_SIGCHAIN_PIN_BEFORE_USE

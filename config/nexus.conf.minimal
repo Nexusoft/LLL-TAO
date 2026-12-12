@@ -1,13 +1,13 @@
-#
-# This is an example nexus.conf. Tailor it to your deployment. Do not change
-# the nexus command line. Any options, put here.
-#
-# This configuration file is for the 'master' branch.
-#
-rpcuser=username
-rpcpassword=password
-apiuser=username
-apipassword=password
-daemon=1
-#mining=1
-#stake=1
+# Minimal NODE5 configuration. Copy to the node data directory as nexus.conf,
+# or merge the options you need into your existing file.
+daemon=0
+
+# Optional local API. Choose strong, unique credentials before uncommenting.
+#apiuser=REPLACE_WITH_API_USER
+#apipassword=REPLACE_WITH_UNIQUE_API_PASSWORD
+
+# Optional local legacy RPC (wallet-enabled builds only).
+#rpcuser=REPLACE_WITH_RPC_USER
+#rpcpassword=REPLACE_WITH_UNIQUE_RPC_PASSWORD
+
+# For mining, see nexus.conf.localhost-mining in the repository.

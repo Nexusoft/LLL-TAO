@@ -14,6 +14,7 @@ ________________________________________________________________________________
 #include <LLC/include/x509_cert.h>
 
 #include <LLP/include/network.h>
+#include <LLP/include/mining_tls.h>
 
 #include <Util/include/debug.h>
 
@@ -24,6 +25,7 @@ namespace LLP
 
     /* The global SSL Context for the LLP */
     SSL_CTX *pSSL_CTX = nullptr;
+    SSL_CTX *pMiningSSL_CTX = nullptr;
 
     /* Perform any necessary processing to initialize the underlying network
      * resources such as sockets, etc.
@@ -75,12 +77,30 @@ namespace LLP
         SSL_load_error_strings();
         OpenSSL_add_ssl_algorithms();
 
-        /* Create the global network SSL object.  NOTE we only support TLS 1.0 and greater, not previous versions of SSL */
+        /* Set an explicit floor instead of inheriting the OpenSSL build's defaults. */
         #if defined(IPHONE) || defined(ANDROID)
             pSSL_CTX = SSL_CTX_new(SSLv23_method());
         #else
             pSSL_CTX = SSL_CTX_new(TLS_method());
         #endif
+        if(!pSSL_CTX)
+            return debug::error(FUNCTION, "Could not create the LLP TLS context");
+
+        #if defined(SSL_CTX_set_min_proto_version) && defined(SSL_CTX_get_min_proto_version)
+        const int nConfiguredMin = SSL_CTX_get_min_proto_version(pSSL_CTX);
+        const bool fFloorSet = nConfiguredMin >= TLS1_2_VERSION
+            || SSL_CTX_set_min_proto_version(pSSL_CTX, TLS1_2_VERSION) == 1;
+        #else
+        const auto nDisabled = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1;
+        const bool fFloorSet = (SSL_CTX_set_options(pSSL_CTX, nDisabled) & nDisabled) == nDisabled;
+        #endif
+
+        if(!fFloorSet)
+        {
+            SSL_CTX_free(pSSL_CTX);
+            pSSL_CTX = nullptr;
+            return debug::error(FUNCTION, "Could not require TLS 1.2 or newer for LLP");
+        }
 
         /* Set the verification callback to always true. */
         SSL_CTX_set_verify(pSSL_CTX, SSL_VERIFY_PEER, LLC::always_true_callback);
@@ -122,6 +142,46 @@ namespace LLP
         if(!cert.Verify(pSSL_CTX))
             return debug::error(FUNCTION, "Certificate Verify Failed for SSL Context");
 
+        if(config::GetBoolArg("-miningsslrequired", false) && !config::GetBoolArg("-miningssl", false))
+            return debug::error(FUNCTION, "-miningsslrequired requires -miningssl=1");
+
+        if(config::GetBoolArg("-miningssl", false))
+        {
+            const std::string strMiningCert = config::GetArg("-miningsslcertificate", "");
+            const std::string strMiningKey = config::GetArg("-miningsslcertificatekey", "");
+            const std::string strClientCA = config::GetArg("-miningsslclientca", "");
+            if(strMiningCert.empty() || strMiningKey.empty())
+                return debug::error(FUNCTION, "Mining TLS requires -miningsslcertificate and -miningsslcertificatekey");
+
+            pMiningSSL_CTX = SSL_CTX_new(TLS_server_method());
+            if(!pMiningSSL_CTX)
+                return debug::error(FUNCTION, "Could not create mining TLS context");
+
+            if(SSL_CTX_set_min_proto_version(pMiningSSL_CTX, TLS1_2_VERSION) != 1
+                || !ConfigureMiningTLSCiphers(pMiningSSL_CTX)
+                || SSL_CTX_use_certificate_chain_file(pMiningSSL_CTX, strMiningCert.c_str()) != 1
+                || SSL_CTX_use_PrivateKey_file(pMiningSSL_CTX, strMiningKey.c_str(), SSL_FILETYPE_PEM) != 1
+                || SSL_CTX_check_private_key(pMiningSSL_CTX) != 1)
+            {
+                SSL_CTX_free(pMiningSSL_CTX);
+                pMiningSSL_CTX = nullptr;
+                return debug::error(FUNCTION, "Invalid mining TLS configuration, certificate or private key");
+            }
+
+            if(!strClientCA.empty())
+            {
+                if(SSL_CTX_load_verify_locations(pMiningSSL_CTX, strClientCA.c_str(), nullptr) != 1)
+                {
+                    SSL_CTX_free(pMiningSSL_CTX);
+                    pMiningSSL_CTX = nullptr;
+                    return debug::error(FUNCTION, "Could not load mining TLS client CA");
+                }
+                SSL_CTX_set_verify(pMiningSSL_CTX, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+            }
+            else
+                SSL_CTX_set_verify(pMiningSSL_CTX, SSL_VERIFY_NONE, nullptr);
+        }
+
         /* Debug logging. */
         debug::log(3, FUNCTION, "SSL context and certificate creation complete.");
         debug::log(2, FUNCTION, "Network resource initialization complete");
@@ -148,6 +208,9 @@ namespace LLP
 
         /* Free the SSL context. */
         SSL_CTX_free(pSSL_CTX);
+        SSL_CTX_free(pMiningSSL_CTX);
+        pSSL_CTX = nullptr;
+        pMiningSSL_CTX = nullptr;
 
         return true;
     }

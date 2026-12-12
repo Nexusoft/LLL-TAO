@@ -1,32 +1,19 @@
-#
-# This is an example nexus.conf. Tailor it to your deployment. Do not change
-# the nexus command line. Any options, put here.
-#
+# Private-network lab client. Review before use in an isolated data directory.
+# Optional authenticated local API/RPC; do not enable remote access by default.
+#apiuser=REPLACE_WITH_API_USER
+#apipassword=REPLACE_WITH_UNIQUE_API_PASSWORD
+#rpcuser=REPLACE_WITH_RPC_USER
+#rpcpassword=REPLACE_WITH_UNIQUE_RPC_PASSWORD
 
-#default RPC user/pass.  PLEASE CHANGE THESE TO SUITABLE VALUES
-rpcuser=username
-rpcpassword=password
-rpcremote=1
-
-#default API user/pass to blank for private network and disable authentication of API requests
-apiauth=0
-apiuser=
-apipassword=
-apiremote=1
-
-rpcallowip=127.0.0.1
 testnet=100
+# Replace the seed addresses with your private network's nodes.
 addnode=240.0.255.1
 addnode=240.0.255.2
-beta=0
-fastsync=1
-server=1
 daemon=1
-threads=10            
-verbose=3    
+threads=10
+verbose=3
 maxconnections=16
 private=1
-apisessions=1
 nodns=1
 argon2=1
         

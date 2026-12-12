@@ -69,10 +69,6 @@ In order to invoke this URI endpoint, you need to ensure you are connecting to t
 ./nexus profiles/create/master username=user password=pass1 pin=1234
 ```
 
-The above shows how to use the CLI to make a call to your local daemon. In order for this to work, you need to make sure your daemon is configured with `apiauth=0` or `-noapiauth` if you have not defined credentials with `apiuser=<user>` and `apipassword=<password>`. Without either of these options, it will assume this is a relay node and not turn on the API server and you will see this warning message in daemon logs on startup:
-
-```
-NOTICE: API SERVER DISABLED
-NOTICE: You must set apiuser=<user> and apipassword=<password> configuration.
-NOTICE: If you intend to run the API server without authenticating, set apiauth=0
-```
+The daemon must be running with `apiuser` and `apipassword` configured.
+Without credentials, the API server is disabled by default.
+See the [API quick start](../guides/how-to-api.md) for a read-only request.

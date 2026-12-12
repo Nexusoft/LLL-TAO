@@ -40,7 +40,7 @@ The following verbs are currently supported by this command-set:
 |[`transactions`](#-transactions) | List all transactions that modified specified object | `any`, `asset`, `raw`, `readonly`, `schema` |
 |[`history`](#-history) | Generate the history of all last states | `any`, `asset`, `raw`, `readonly`, `schema` |
 |[`update`](#-update) | Update a specified object | `any`, `asset`, `raw`, `readonly`, `schema` |
-|[`verify`](#-verify) | Verify if a given register has been tokenized | `partial` |
+|`verify` | Verify if a given register has been tokenized | `partial` |
 
 ### Example:
 
@@ -89,7 +89,7 @@ When creating or modifying a register, a format is required to encode the operat
 | `basic`    | Takes all additional string arguments as `key=value`, updates or creates fields of object with string type |
 | `json`     | Takes string argument `json=<json>`, updates or creates fields of object for any type and mutability |
 
-Please see the [``FORMATS``](FORMATS.MD) page to learn how to use the above formats in more details.
+See [Formats](../FORMATS.MD) for details.
 
 
 -----------------------------------

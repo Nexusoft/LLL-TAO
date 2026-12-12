@@ -1,0 +1,25 @@
+[package]
+name = "nexus-mining-noise"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "5.1", default-features = false }
+# Enable cleanup in the MAC and hash backends as well as the AEAD.
+poly1305 = { version = "0.9", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+snow = { version = "=0.10.3", default-features = false, features = [
+    "std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2",
+] }
+subtle = "2.6"
+tempfile = "3.24"
+zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -36,18 +36,23 @@ The Nexus API supports `TLS` which can be accessed through the `HTTPS` protocol.
 https://localhost:8443/system/get/info
 ```
 
-Unless you have setup a certificate signed by a CA, you will have issues with certification verification. If using curl, you can proceed anyhow using the following syntax:
+For a private CA, provide its trust bundle to the client rather than skipping
+verification. The certificate must match the name used in the URL:
 
 ```
-curl --insecure https://localhost:8443/system/get/info
+curl --cacert /path/to/ca.pem --user "$NEXUS_API_USER" https://localhost:8443/system/get/info
 ```
 
-If accessing through php or other means, refer to their relevant documentation to allow self-signed certificates.
+See the [node TLS settings](../reference/nexus.conf.md#apirpc-settings)
+for the server-side configuration.
 
 
 ## `Authentication`
 
-The API supports the `HTTP Basic` authentication scheme.  This requires the caller to set an `Authorization` HTTP header with the value `Basic <credentials>` with the `<credendtials>` portion set to `apiuser:apipassword` in `base64` encoding. On the API server side the authentication is configured by adding `apiuser=<username>` and `apipassword=<password>` to the nexus.conf.  If you wish to disable authentication entirely, you can do so by setting `apiauth=0` in your nexus.conf, the daemon will not start the API server if you do not configure credentials or set `-apiauth=0` in your configuration.
+The API uses HTTP Basic authentication: `Authorization: Basic <credentials>`,
+where `<credentials>` is the base64 encoding of `apiuser:apipassword`.
+Configure both values in `nexus.conf`; otherwise the API server is disabled
+by default. Keep authentication enabled. Base64 is not encryption.
 
 
 ## `Sessions`
@@ -56,13 +61,15 @@ The API can be configured to run in multiuser mode, allowing multiple signature 
 
 ## `Request Encoding`
 
-All API requests can be made using multiple encoding methods. To make a command in your web-browser, or through the simplest interface you can use a `GET` form:
+Use URL-encoded query parameters for GET requests:
 
 ```
-http://localhost:8080/sessions/create/local?username=user1&password=pass1&pin=1234
+http://localhost:8080/system/get/info
 ```
 
-If making request using the `POST` endpoint, you can follow the same semantics using **url-form-encoding** inside the `POST` data:
+For POST requests, use `application/x-www-form-urlencoded` or
+`application/json`. Use POST for credentials so they do not appear in the URL.
+An example form-encoded request body:
 
 ```
 http://localhost:8080/sessions/create/local
@@ -74,10 +81,10 @@ username=user&password=pass1&pin=1234
 The simplest way to obtain this is by using an HTML form:
 
 ```
-<form type='post' action='http://localhost:8080/sessions/create/local'>
-<input type='text' id='username'>
-<input type='text' id='password'>
-<input type='text' id='pin'>
+<form method='post' action='http://localhost:8080/sessions/create/local'>
+<input type='text' name='username'>
+<input type='password' name='password'>
+<input type='password' name='pin'>
 <input type='submit' value='Login!'>
 </form>
 ```

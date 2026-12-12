@@ -28,9 +28,48 @@ ________________________________________________________________________________
 #include <openssl/bio.h>
 
 #include <cstdio>
+#include <memory>
 
 namespace LLC
 {
+    namespace
+    {
+        bool SetSelfSignedName(X509* certificate, const std::string& commonName)
+        {
+            /* The old C=ORG entry failed OpenSSL's two-character country limit. */
+            std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), X509_NAME_free);
+            return name
+                && X509_NAME_add_entry_by_txt(name.get(), "O", MBSTRING_ASC,
+                    reinterpret_cast<const unsigned char*>("Nexus"), -1, -1, 0) == 1
+                && X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+                    reinterpret_cast<const unsigned char*>(commonName.c_str()), -1, -1, 0) == 1
+                && X509_set_subject_name(certificate, name.get()) == 1
+                && X509_set_issuer_name(certificate, name.get()) == 1;
+        }
+
+        const unsigned char* ASN1Data(const ASN1_STRING* value)
+        {
+            if(!value)
+                return nullptr;
+
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+            return value->data;
+#else
+            return ASN1_STRING_get0_data(value);
+#endif
+        }
+
+        std::string CertificateTime(const ASN1_TIME* time)
+        {
+            const auto* data = ASN1Data(time);
+            if(!data)
+                return std::string();
+
+            const int size = ASN1_STRING_length(time);
+            return size > 0
+                ? std::string(reinterpret_cast<const char*>(data), size) : std::string();
+        }
+    }
 
     /** Default Constructor **/
     X509Cert::X509Cert(uint32_t bits)
@@ -56,8 +95,14 @@ namespace LLC
         /* Store the CA Bundle path as this is only used for verification */
         strCertBundle = strCABundle;
 
-        /* Read the private key PEM file from the key path. */
+        /* Read the private key PEM file from the key path.
+         * The "e" flag (glibc extension) sets O_CLOEXEC to prevent the fd
+         * from leaking private key material into child processes. */
+#ifdef __linux__
+        FILE *pFile = fopen(strKey.c_str(), "rbe");
+#else
         FILE *pFile = fopen(strKey.c_str(), "rb");
+#endif
         if(!pFile)
             return debug::error(FUNCTION, "X509Cert : Unable to open certificate key file: ", strKey);
 
@@ -70,7 +115,11 @@ namespace LLC
         debug::log(0, "Loading external SSL certificate: ", strCert);
 
         /* Read the certificate PEM file from the certificate path. */
+#ifdef __linux__
+        pFile = fopen(strCert.c_str(), "rbe");
+#else
         pFile = fopen(strCert.c_str(), "rb");
+#endif
         if(!pFile)
             return debug::error(FUNCTION, "X509Cert : Unable to open cert file: ", strCert);
 
@@ -105,8 +154,14 @@ namespace LLC
         std::string strKeyPath = strFolder + "key.pem";
         std::string strCertPath = strFolder + "cert.pem";
 
-        /* Write the private key PEM file to the key path. */
+        /* Write the private key PEM file to the key path.
+         * The "e" flag (glibc extension) sets O_CLOEXEC to prevent the fd
+         * from leaking private key material into child processes. */
+#ifdef __linux__
+        FILE *pFile = fopen(strKeyPath.c_str(), "wbe");
+#else
         FILE *pFile = fopen(strKeyPath.c_str(), "wb");
+#endif
         if(!pFile)
             return debug::error(FUNCTION, "X509Cert : Unable to open key file.");
         bool ret = PEM_write_PrivateKey(pFile, pkey, nullptr, nullptr, 0, nullptr, nullptr);
@@ -115,7 +170,11 @@ namespace LLC
             return debug::error(FUNCTION, "X509Cert : Unable to write key file.");
 
         /* Write the certificate PEM file to the certificate path. */
+#ifdef __linux__
+        pFile = fopen(strCertPath.c_str(), "wbe");
+#else
         pFile = fopen(strCertPath.c_str(), "wb");
+#endif
         if(!pFile)
             return debug::error(FUNCTION, "X509Cert : Unable to open cert file.");
         ret = PEM_write_X509(pFile, px509);
@@ -171,20 +230,8 @@ namespace LLC
         /*Set the public key for the certificate. */
         X509_set_pubkey(px509, pkey);
 
-        /* Self-signed certificate, set the name of issuer to the name of the subject. */
-        X509_NAME *name = X509_get_subject_name(px509);
-
-        /* Provide country code "C", organization "O", and common name "CN" */
-        X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, (uint8_t *)"ORG", -1, -1, 0);
-        X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (uint8_t *)"Nexus", -1, -1, 0);
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (uint8_t *)strCN.c_str(), -1, -1, 0);
-
-        /* Set the issuer name. */
-        X509_set_issuer_name(px509, name);
-
-        /* Peform the sign. */
-        X509_sign(px509, pkey, EVP_sha1());
-
+        if(!SetSelfSignedName(px509, strCN) || X509_sign(px509, pkey, EVP_sha1()) <= 0)
+            return debug::error(FUNCTION, "Could not name or sign the RSA certificate");
 
         return true;
     }
@@ -223,19 +270,8 @@ namespace LLC
         /*Set the public key for the certificate. */
         X509_set_pubkey(px509, pkey);
 
-        /* Self-signed certificate, set the name of issuer to the name of the subject. */
-        X509_NAME *name = X509_get_subject_name(px509);
-
-        /* Provide country code "C", organization "O", and common name "CN" */
-        X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, (uint8_t *)"ORG", -1, -1, 0);
-        X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (uint8_t *)"Nexus", -1, -1, 0);
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (uint8_t *)strCN.c_str(), -1, -1, 0);
-
-        /* Set the issuer name. */
-        X509_set_issuer_name(px509, name);
-
-        /* Peform the sign. */
-        X509_sign(px509, pkey, EVP_sha1());
+        if(!SetSelfSignedName(px509, strCN) || X509_sign(px509, pkey, EVP_sha1()) <= 0)
+            return debug::error(FUNCTION, "Could not name or sign the EC certificate");
 
         return true;
     }
@@ -590,7 +626,9 @@ namespace LLC
         uint8_t nVersion = X509_get_version(px509);
 
         /* Get the certificate serial number */
-        uint8_t nSerial = *X509_get_serialNumber(px509)->data;
+        const auto* serial = X509_get_serialNumber(px509);
+        const auto* serialData = ASN1Data(serial);
+        const uint8_t nSerial = serialData && ASN1_STRING_length(serial) > 0 ? *serialData : 0;
 
         /* Get the subject line */
         char *str = X509_NAME_oneline(X509_get_subject_name(px509), 0, 0);
@@ -606,10 +644,10 @@ namespace LLC
         uint8_t nSigScheme = X509_get_signature_nid(px509);
 
         /* Not before time */
-        std::string strNotBefore((char*)X509_get_notBefore(px509)->data);
+        const std::string strNotBefore = CertificateTime(X509_get_notBefore(px509));
 
         /* Not after time */
-        std::string strNotAfter((char*)X509_get_notAfter(px509)->data);
+        const std::string strNotAfter = CertificateTime(X509_get_notAfter(px509));
 
         /* Public key */
         std::vector<uint8_t> vchKey;

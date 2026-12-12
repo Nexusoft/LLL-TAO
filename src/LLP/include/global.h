@@ -25,6 +25,7 @@ ________________________________________________________________________________
 #include <LLP/types/lookup.h>
 #include <LLP/types/rpcnode.h>
 #include <LLP/types/miner.h>
+#include <LLP/types/stateless_miner_connection.h>
 
 namespace LLP
 {
@@ -33,13 +34,14 @@ namespace LLP
 
 
     /** List of LLP Server Instances. **/
-    extern Server<TritiumNode>*  TRITIUM_SERVER;
-    extern Server<LookupNode>*   LOOKUP_SERVER;
-    extern Server<TimeNode>*     TIME_SERVER;
-    extern Server<APINode>*      API_SERVER;
-    extern Server<FileNode>*     FILE_SERVER;
-    extern Server<RPCNode>*      RPC_SERVER;
-    extern Server<Miner>*        MINING_SERVER;
+    extern Server<TritiumNode>*             TRITIUM_SERVER;
+    extern Server<LookupNode>*              LOOKUP_SERVER;
+    extern Server<TimeNode>*                TIME_SERVER;
+    extern Server<APINode>*                 API_SERVER;
+    extern Server<FileNode>*                FILE_SERVER;
+    extern Server<RPCNode>*                 RPC_SERVER;
+    extern Server<Miner>*                   MINING_SERVER;
+    extern Server<StatelessMinerConnection>* STATELESS_MINER_SERVER;
 
 
     /** Current session identifier. **/
@@ -123,7 +125,7 @@ namespace LLP
                    fConnected = pServer->AddConnection(rAddress, pServer->GetPort(true), true, true);
 
                 /* If SSL connection failed or was not attempted and SSL is not required, attempt on the non-SSL port */
-                if(!fConnected && !pServer->SSLRequired())
+                if(!fConnected && !pServer->SSLRequired() && !pServer->UsesPeerTLS())
                     fConnected = pServer->AddConnection(rAddress, pServer->GetPort(false), false, true);
             }
         }
@@ -133,7 +135,10 @@ namespace LLP
         {
             /* Add nodes and resolve potential DNS lookups. */
             for(const auto& rNode : config::mapMultiArgs["-addnode"])
-                pServer->AddNode(rNode, true);
+                if(pServer->UsesPeerTLS())
+                    pServer->AddConnection(rNode, pServer->GetPort(true), true, true);
+                else
+                    pServer->AddNode(rNode, true);
         }
     }
 

@@ -236,6 +236,9 @@ namespace TAO::Ledger
          **/
         bool Check(const uint8_t nFlags = 0) const;
 
+        /** Verify the transaction signature regardless of synchronization state. **/
+        bool VerifySignature() const;
+
 
         /** Verify
          *

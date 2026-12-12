@@ -19,11 +19,17 @@ ________________________________________________________________________________
 #include <LLP/templates/trigger.h>
 #include <LLP/include/version.h>
 
+#include <Util/include/args.h>
+#include <Util/include/debug.h>
 #include <Util/include/mutex.h>
 #include <Util/templates/datastream.h>
 
 #include <vector>
+#include <algorithm>
+#include <queue>
 #include <condition_variable>
+#include <functional>
+#include <utility>
 
 namespace LLP
 {
@@ -51,6 +57,35 @@ namespace LLP
 
     protected:
 
+        bool WritePacketPair(const PacketType& first, const PacketType& second);
+        bool WritePacketBytes(const std::vector<uint8_t>& vBytes, bool fPriority,
+                              const std::function<bool()>& fnMaySend, uint32_t nPackets);
+
+        std::vector<uint8_t> vFrameHeader;
+        std::vector<uint8_t> vFrameLength;
+
+        bool ReadFrameField(std::vector<uint8_t>& vField, const size_t nLength, int32_t& nAvailable)
+        {
+            if(vField.size() > nLength)
+                return debug::error(FUNCTION, "frame field exceeds expected length");
+            if(vField.size() == nLength)
+                return true;
+
+            if(HasBufferedTransport())
+                nAvailable = std::max<int32_t>(nAvailable, 1);
+            if(nAvailable <= 0)
+                return false;
+
+            std::vector<uint8_t> vRead(std::min<size_t>(nAvailable, nLength - vField.size()));
+            const int32_t nRead = Read(vRead, vRead.size());
+            if(nRead > 0)
+            {
+                vField.insert(vField.end(), vRead.begin(), vRead.begin() + nRead);
+                nAvailable -= nRead;
+            }
+            return vField.size() == nLength;
+        }
+
         /** Event
          *
          *  Pure Virtual Event Function to be Overridden allowing Custom Read Events.
@@ -76,8 +111,77 @@ namespace LLP
 
     public:
 
+        /** IsTimeoutExempt
+         *
+         *  Virtual method to determine if this connection should be exempted from
+         *  the aggressive POLL_EMPTY and TIMEOUT_WRITE checks in the DataThread
+         *  polling loop.
+         *
+         *  Mining connections override this to return true when the miner has
+         *  completed Falcon authentication.  Authenticated miners are still
+         *  subject to a longer, finite read-idle timeout returned by
+         *  GetReadTimeout() — they are NOT exempt from read-idle timeout
+         *  entirely.  This prevents shadow-ban scenarios where a stalled read
+         *  pipeline would leave a connection alive indefinitely while server-
+         *  initiated PUSH notifications continue to succeed.
+         *
+         *  @return true if connection should bypass aggressive socket checks.
+         *
+         **/
+        virtual bool IsTimeoutExempt() const { return false; }
+
+
+        /** GetReadTimeout
+         *
+         *  Virtual method to return the maximum read-idle timeout in
+         *  milliseconds.  The DataThread uses this instead of the fixed
+         *  TIMEOUT * 1000 value when a connection is timeout-exempt
+         *  (authenticated mining connections).
+         *
+         *  The default returns 0, which means "use the DataThread TIMEOUT".
+         *  Mining connections override this to return a long but finite value
+         *  (default 600 000 ms = 10 minutes, configurable via
+         *  -miningreadtimeout) so that a stalled read pipeline is eventually
+         *  cleaned up rather than persisting indefinitely.
+         *
+         *  @return read-idle timeout in milliseconds, or 0 to use the default.
+         *
+         **/
+        virtual uint32_t GetReadTimeout() const { return 0; }
+
+
+        /** GetWriteTimeout
+         *
+         *  Virtual method to return the write-stall timeout in milliseconds.
+         *  The DataThread uses this to decide when to disconnect a connection
+         *  whose send buffer has pending data but no successful Flush() has
+         *  completed within the timeout period (DISCONNECT::TIMEOUT_WRITE).
+         *
+         *  The default is 5 000 ms (5 seconds), suitable for P2P connections.
+         *
+         *  Mining connections override this to return a longer timeout
+         *  (default 30 000 ms) because miners may temporarily stop reading
+         *  during CPU-intensive proof-of-work computation, causing the TCP
+         *  receive window to close.  A 5-second write stall is normal during
+         *  heavy hashing or fork resolution bursts.
+         *
+         *  @return write-stall timeout in milliseconds.
+         *
+         **/
+        virtual uint32_t GetWriteTimeout() const
+        {
+            return config::GetArg("-writetimeout", 5000);
+        }
+
+
         /** Incoming Packet Being Built. **/
         PacketType     INCOMING;
+
+        bool HasPartialPacket() const
+        {
+            return !vFrameHeader.empty() || !vFrameLength.empty()
+                || (!INCOMING.IsNull() && !INCOMING.Complete());
+        }
 
 
         /** DDOS Score for Connection. **/
@@ -100,6 +204,10 @@ namespace LLP
         std::atomic<bool> fCONNECTED;
 
 
+        /** Count consecutive authenticated POLL_EMPTY near-misses. **/
+        std::atomic<uint32_t> nConsecutivePollEmptyStrikes;
+
+
         /** Index for the current data thread processing. **/
         int32_t nDataThread;
 
@@ -110,6 +218,129 @@ namespace LLP
 
         /** Condition variable pointer from data thread. **/
         std::condition_variable* FLUSH_CONDITION;
+
+
+        /** Mutex paired with the data thread's flush condition and predicates. **/
+        std::mutex* FLUSH_CONDITION_MUTEX;
+
+
+        /** QueuePacket
+         *
+         *  Enqueues a pre-built packet for deferred sending by the write-service
+         *  path.
+         *  This decouples the caller (e.g., SendChannelNotification on the
+         *  block-acceptance notification thread) from SOCKET_MUTEX contention.
+         *  The caller builds the packet and enqueues it under the flush wait
+         *  mutex, without taking SOCKET_MUTEX. FLUSH_THREAD drains the queue on
+         *  its next iteration, performing the actual WritePacket() buffering
+         *  outside the caller's path. On
+         *  Linux mining connections, EPOLLOUT-assisted DataThread service then
+         *  handles kernel-facing drain of buffered bytes.
+         *
+         *  @param[in] PACKET The packet to enqueue for deferred sending.
+         *  @param[in] fnMaySend Optional check evaluated immediately before writing.
+         *  @param[in] fnSent Optional callback invoked after a successful write.
+         *
+         **/
+        void QueuePacket(const PacketType& PACKET, std::function<bool()> fnMaySend = {},
+                         std::function<void()> fnSent = {})
+        {
+            std::unique_lock<std::mutex> FLUSH_LOCK;
+            if(FLUSH_CONDITION_MUTEX)
+                FLUSH_LOCK = std::unique_lock<std::mutex>(*FLUSH_CONDITION_MUTEX);
+
+            {
+                LOCK(OUTGOING_MUTEX);
+                OUTGOING_QUEUE.push({PACKET, std::move(fnMaySend), std::move(fnSent)});
+
+                /* Publish under the wait mutex so the flush wakeup cannot be lost. */
+                fHasOutgoing.store(true, std::memory_order_release);
+            }
+
+            /* Wake FLUSH_THREAD to drain the queue. */
+            if(FLUSH_CONDITION)
+                FLUSH_CONDITION->notify_all();
+        }
+
+
+        /** DrainOutgoingQueue
+         *
+         *  Called by FLUSH_THREAD to drain all queued outgoing packets into the
+         *  socket write path.
+         *  Each packet is written via WritePacket() which serializes it
+         *  and hands it to Socket::Write().
+         *
+         *  @return the number of packets drained.
+         *
+         **/
+        uint32_t DrainOutgoingQueue()
+        {
+            uint32_t nDrained = 0;
+
+            /* Grab all packets under lock, then release lock before writing.
+             * This minimizes contention between QueuePacket() callers and
+             * the FLUSH_THREAD drain path.  Use move-assignment to transfer
+             * ownership of queue contents efficiently. */
+            std::queue<QueuedPacket> qLocal;
+            {
+                LOCK(OUTGOING_MUTEX);
+                qLocal = std::move(OUTGOING_QUEUE);
+
+                /* Reset the underlying queue to a clean empty state after move. */
+                OUTGOING_QUEUE = std::queue<QueuedPacket>();
+
+                /* Do not clear a concurrent producer's flag after releasing the queue lock. */
+                fHasOutgoing.store(false, std::memory_order_release);
+            }
+
+            /* Write each packet — WritePacket() handles buffering and
+             * SOCKET_MUTEX acquisition internally. */
+            while(!qLocal.empty())
+            {
+                const auto& queued = qLocal.front();
+                WritePacket(queued.packet, false, queued.fnMaySend, queued.fnSent);
+                qLocal.pop();
+                ++nDrained;
+            }
+
+            return nDrained;
+        }
+
+
+        /** HasQueuedPackets
+         *
+         *  Lock-free check for queued outgoing packets.
+         *  Uses an atomic flag updated by QueuePacket() and DrainOutgoingQueue()
+         *  to avoid mutex contention in the FLUSH_THREAD wait predicate
+         *  (which evaluates for every connection on every wakeup).
+         *
+         *  @return true if the outgoing queue is likely non-empty.
+         *
+         **/
+        bool HasQueuedPackets() const
+        {
+            return fHasOutgoing.load(std::memory_order_acquire);
+        }
+
+
+        /** NeedsWriteService
+         *
+         *  Semantic helper for pending outbound work on this connection.
+         *  True means the connection still needs write-side service from the
+         *  runtime, either because packets are still queued in memory or
+         *  because bytes are already buffered for socket delivery.
+         *
+         *  Linux mining DataThreads use this to decide when EPOLLOUT should be
+         *  armed without exposing the lower-level buffer and queue details to
+         *  the epoll coordination logic.
+         *
+         *  @return true if this connection still needs write-side service.
+         *
+         **/
+        bool NeedsWriteService() const
+        {
+            return HasQueuedPackets() || Buffered() > 0 || TLSReadWantsWrite();
+        }
 
 
         /** Total incoming packets. **/
@@ -148,6 +379,31 @@ namespace LLP
 
         /** Special foreign triggers for connection. **/
         std::map<message_t, Trigger*> TRIGGERS;
+
+
+        /** Mutex to protect the outgoing packet queue. **/
+        std::mutex OUTGOING_MUTEX;
+
+        /** Serialize guarded writes with their delivery-state publication. **/
+        std::mutex DELIVERY_MUTEX;
+
+
+        /** Queue of packets enqueued by QueuePacket() for deferred
+         *  sending by FLUSH_THREAD via DrainOutgoingQueue(). **/
+        struct QueuedPacket
+        {
+            PacketType packet;
+            std::function<bool()> fnMaySend;
+            std::function<void()> fnSent;
+        };
+        std::queue<QueuedPacket> OUTGOING_QUEUE;
+
+
+        /** Lock-free flag for HasQueuedPackets() — avoids mutex contention
+         *  in the FLUSH_THREAD wait predicate (evaluated for every connection
+         *  on every wakeup; with 500+ connections this saves ~500 mutex
+         *  acquisitions per predicate evaluation). **/
+        std::atomic<bool> fHasOutgoing{false};
 
 
     public:
@@ -294,9 +550,18 @@ namespace LLP
          *  Write a single packet to the TCP stream.
          *
          *  @param[in] PACKET The packet of type PacketType to write.
+         *  The callback overload serializes guarded writes and publication.
+         *  Call it without holding locks acquired by fnSent; the callback runs
+         *  outside the flush/socket locks and must not re-enter guarded writes.
          *
          **/
-        void WritePacket(const PacketType& PACKET);
+        bool WritePacket(const PacketType& PACKET);
+        bool WritePacket(const PacketType& PACKET, bool fPriority);
+        bool WritePacket(const PacketType& PACKET, bool fPriority,
+                         const std::function<bool()>& fnMaySend);
+        bool WritePacket(const PacketType& PACKET, bool fPriority,
+                         const std::function<bool()>& fnMaySend,
+                         const std::function<void()>& fnSent);
 
 
         /** ReadPacket

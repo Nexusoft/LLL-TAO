@@ -1,28 +1,20 @@
-#
-# This is an example nexus.conf for the Legacy Mainnet. Tailor it to your deployment. Do not change
-# the nexus command line. Any options, put here.
-#
-# This configuration file is for the 'merging' branch.
-#
+# Mainnet example for NODE5. Review before copying as nexus.conf.
 
 #this will launch the process into the background
 daemon=1
 
-#default RPC user/pass.  PLEASE CHANGE THESE TO SUITABLE VALUES
-rpcuser=username
-rpcpassword=password
+# Optional local legacy RPC (wallet-enabled builds only).
+#rpcuser=REPLACE_WITH_RPC_USER
+#rpcpassword=REPLACE_WITH_UNIQUE_RPC_PASSWORD
 
-#default API user/pass.  PLEASE CHANGE THESE TO SUITABLE VALUES
-apiuser=username
-apipassword=password
+# Optional authenticated local API.
+#apiuser=REPLACE_WITH_API_USER
+#apipassword=REPLACE_WITH_UNIQUE_API_PASSWORD
 
-#OPTIONAL: Allows API authentication to be disabled
-#apiauth=0
-
-#OPTIONAL: Sets log file verobosity, default 0
+# Set log verbosity (default: 0).
 #verbose=0
 
-#OPTIONAL: enable mining server (for a remote miner to connect to)
+# Optional mining listener; see docs/reference/nexus.conf.md for access rules.
 #mining=1
 
 #OPTIONAL: enable staking (to generate blocks inside the process)
@@ -37,8 +29,8 @@ apipassword=password
 #OPTIONAL: Allows the node to automatically log in with sig chain credentials and unlock the node for Mining, Staking, and Notifications 
 #autologin=1
 #username=testuser
-#password=testpassword
-#pin=1234
+#password=YOUR_SIGCHAIN_PASSWORD
+#pin=YOUR_SIGCHAIN_PIN
 
 #OPTIONAL: If autologin is set to 1, this additional setting will create the signature chain if it does not exist
 #autocreate=0

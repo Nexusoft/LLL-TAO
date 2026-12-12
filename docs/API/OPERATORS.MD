@@ -64,21 +64,21 @@ This above command will return a JSON object with our filtered result:
 
 The following operators are supported for this API command-set:
 
-[`array`](#array) - Generate a list of values given from a set of filtered results as a JSON array.
+`array` - Generate a list of values given from a set of filtered results as a JSON array.
 
-[`count`](#count) - Find the total number of entries returned in a given JSON list.
+`count` - Find the total number of entries returned in a given JSON list.
 
-[`floor`](#floor) - Convert all values in a result to integers by stripping off decimals.
+`floor` - Convert all values in a result to integers by stripping off decimals.
 
-[`max`](#max)     - Find the maximum value in the given set, and return this as result.
+`max` - Find the maximum value in the given set.
 
-[`mean`](#mean)   - Calculate the mean or average value across a set of filtered results.  
+`mean` - Calculate the mean or average value across a set of filtered results.
 
-[`min`](#min)     - Find the minimum value in the given set, and return this as result.
+`min` - Find the minimum value in the given set.
 
-[`mode`](#mode)    - Find the value with the most occurrences across the data-set.
+`mode` - Find the value with the most occurrences across the data set.
 
-[`sum`](#sum)     - Compute a sum of a set of values derived from filtered results.
+`sum` - Compute a sum of values from filtered results.
 
 
 **Example:**

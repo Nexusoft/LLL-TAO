@@ -22,6 +22,7 @@ ________________________________________________________________________________
 #include <cstdint>
 #include <mutex>
 #include <atomic>
+#include <memory>
 
 
 typedef struct ssl_st SSL;
@@ -29,6 +30,7 @@ typedef struct ssl_ctx_st SSL_CTX;
 
 namespace LLP
 {
+    class MiningNoiseSocket;
 
     /** Max send buffer size. **/
     const uint64_t MAX_SEND_BUFFER = 17 * 1024 * 1024; //17MB max send buffer
@@ -42,6 +44,7 @@ namespace LLP
      **/
     class Socket : public pollfd
     {
+        friend class PeerTLS;
 
         /** Mutex for thread synchronization. **/
         mutable std::recursive_mutex SOCKET_MUTEX;
@@ -49,8 +52,15 @@ namespace LLP
 
         /* SSL object */
         SSL* pSSL;
+        std::shared_ptr<MiningNoiseSocket> miningNoise;
+
+        int32_t ReadNoise(void* data, size_t size);
+        int32_t WriteWire(const std::vector<uint8_t>& data, size_t size);
 
     protected:
+
+        /** Size charged to the send buffer (including Noise record overhead). **/
+        uint64_t WriteWireSize(size_t nBytes) const;
 
         /** Mutex to protect buffered data. **/
         mutable std::mutex ADDRESS_MUTEX;
@@ -63,16 +73,37 @@ namespace LLP
         /** Keep track of last time data was received. **/
         std::atomic<uint64_t> nLastRecv;
 
+        /** Total plaintext bytes read, used to detect TLS receive progress. **/
+        std::atomic<uint64_t> nReceivedBytes{0};
+        std::atomic<bool> fTLSReadWantsWrite{false};
+        std::vector<uint8_t> vTLSReadBuffer;
+        size_t nTLSReadOffset{0};
+        size_t nTLSReadSize{0};
+
 
         /** The error codes for socket. **/
         std::atomic<int32_t> nError;
 
 
-        /** Oversize buffer for large packets. **/
+        /** Ordered overflow buffer for complete and partially sent packets. **/
         std::vector<uint8_t> vBuffer;
 
 
-        /** Keep track of the buffer with an atomic. */
+        /** Read offset into vBuffer.
+         *
+         *  Instead of erasing sent bytes from the front of vBuffer (O(n) memmove),
+         *  Flush() advances this offset past the bytes it has sent.  vBuffer is
+         *  compacted (cleared and offset reset) only when all bytes have been
+         *  consumed, keeping every Flush() iteration O(1) for the common case.
+         *
+         *  Protected by SOCKET_MUTEX (same as vBuffer).
+         *  Always satisfies: m_nFlushOffset <= vBuffer.size(). **/
+        size_t m_nFlushOffset;
+
+        /* An SSL_write that returns WANT_* must be retried with the same length. */
+        size_t m_nTLSRetrySize;
+
+        /** Keep track of total buffered bytes. */
         std::atomic<uint64_t> nBufferSize;
 
 
@@ -109,7 +140,8 @@ namespace LLP
 
 
         /** The socket constructor. **/
-        Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL = false);
+        Socket(int32_t nSocketIn, const BaseAddress &addrIn, const bool& fSSL = false,
+               SSL_CTX* pContext = nullptr);
 
 
         /** Constructor for socket
@@ -161,6 +193,20 @@ namespace LLP
          **/
         int32_t Available() const;
 
+        /** A secure transport may retain readable bytes after the fd drains. **/
+        bool ReadBuffered() const;
+        bool HasBufferedTransport() const;
+
+        bool EnableMiningNoise(bool stateless);
+        enum class NoiseReadiness { Ready, Waiting, ReplySent, Failed };
+        NoiseReadiness AdvanceMiningNoise();
+        enum class NoiseHealth { Healthy, TimedOut, Failed };
+        NoiseHealth MiningNoiseHealth() const;
+        bool HasPartialMiningNoiseRecord() const;
+
+        uint64_t ReceivedBytes() const { return nReceivedBytes.load(); }
+        bool TLSReadWantsWrite() const { return fTLSReadWantsWrite.load(); }
+
 
         /** Close
          *
@@ -208,6 +254,12 @@ namespace LLP
          **/
         int32_t Write(const std::vector<uint8_t>& vData, size_t nBytes);
 
+        /* Priority is retained for callers, but cannot reorder the byte stream. */
+        int32_t Write(const std::vector<uint8_t>& vData, size_t nBytes, bool fPriority);
+
+        /** Send-buffer limit shared by packet admission, Noise writes, and connection health checks. **/
+        virtual uint64_t GetMaxSendBuffer() const;
+
 
         /** Flush
          *
@@ -247,11 +299,23 @@ namespace LLP
 
 
         /** Errors
+          *
+          *  Checks for any flags in the Error Handle.
+          *
+          **/
+        bool Errors() const;
+
+
+        /** RefreshSocketError
          *
-         *  Checks for any flags in the Error Handle.
+         *  Query the kernel's pending SO_ERROR state for this socket and cache
+         *  any non-zero result into nError so the DataThread can remove the
+         *  connection on its next pass.
+         *
+         *  @return the pending socket error code, or 0 if none is pending.
          *
          **/
-        bool Errors() const;
+        int32_t RefreshSocketError();
 
 
         /** Error
@@ -269,7 +333,7 @@ namespace LLP
          *  @param[in] fSSL_ The flag to set SSL on or off.
          *
          **/
-         void SetSSL(bool fSSL);
+         void SetSSL(bool fSSL, SSL_CTX* pContext = nullptr);
 
 
          /** IsSSL
@@ -281,6 +345,8 @@ namespace LLP
 
 
     private:
+
+        int32_t ReadTLS(void* pData, size_t nBytes);
 
         /** error_code
          *

@@ -1,0 +1,204 @@
+name: Release node artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit to build"
+        required: false
+        default: ""
+      version:
+        description: "Version string for the portable ZIP name"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    name: Node (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            arch: x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            arch: arm64
+          - os: macos-15-intel
+            platform: macos-x86_64
+            arch: x64
+          - os: macos-latest
+            platform: macos-arm64
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y build-essential libssl-dev libdb-dev libdb++-dev
+            rustup toolchain install stable --profile minimal
+          else
+            brew install openssl@3 berkeley-db@5
+          fi
+      - name: Build full node
+        shell: bash
+        run: |
+          set -euxo pipefail
+          args=()
+          if [[ '${{ matrix.arch }}' == arm64 ]]; then
+            args+=(ARM64=1 ARM64_FLAGS=-march=armv8-a)
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export RUSTUP_TOOLCHAIN=stable
+            args+=(MINING_NOISE=1)
+          else
+            db="$(brew --prefix berkeley-db@5)"
+            ssl="$(brew --prefix openssl@3)"
+            db_lib="$(find "$db/lib" -name 'libdb_cxx*.dylib' | sort | head -1)"
+            test -n "$db_lib"
+            args+=("BDB_INCLUDE_PATH=$db/include" "BDB_LIB_PATH=$db/lib"
+                   "BDB_LIBRARY=$db_lib" "OPENSSL_INCLUDE_PATH=$ssl/include"
+                   "OPENSSL_LIB_PATH=$ssl/lib" MACOS_MIN_VERSION=12.0)
+          fi
+          make -f makefile.cli -j2 "${args[@]}" nexus
+      - name: Test release and Noise
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 scripts/check-node-release.py ./nexus '5.1.7-rc6 build 6'
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export RUSTUP_TOOLCHAIN=stable
+            python3 scripts/check-node-release.py ./nexus '5.1.7-rc6 build 6' --noise
+            cargo test --locked --manifest-path src/LLP/mining-noise/Cargo.toml
+            args=(MINING_NOISE=1)
+            if [[ '${{ matrix.arch }}' == arm64 ]]; then
+              args+=(ARM64=1 ARM64_FLAGS=-march=armv8-a)
+            fi
+            make -f makefile.cli "${args[@]}" test-mining-noise-socket
+          fi
+      - name: Package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          name="nexus-node-5.1.7-rc6-build6-${{ matrix.platform }}"
+          mkdir -p "dist/$name/third-party-licenses"
+          cp nexus LICENSE docs/release/node/README.md "dist/$name/"
+          cp config/nexus.conf.localhost-mining "dist/$name/nexus.conf.example"
+          cp docs/current/mining/encrypted-mining-transports.md "dist/$name/"
+          git rev-parse HEAD > "dist/$name/SOURCE_COMMIT.txt"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export RUSTUP_TOOLCHAIN=stable
+            python3 scripts/package-noise-licenses.py "dist/$name/third-party-licenses/mining-noise"
+            ldd "dist/$name/nexus" | tee "dist/$name/RUNTIME_DEPENDENCIES.txt"
+            ! grep -q 'not found' "dist/$name/RUNTIME_DEPENDENCIES.txt"
+            python3 scripts/check-node-release.py "dist/$name/nexus" '5.1.7-rc6 build 6' --noise
+          else
+            db="$(brew --prefix berkeley-db@5)"
+            cp -L "$db"/lib/libdb*.dylib "dist/$name/"
+            for target in "dist/$name/nexus" "dist/$name"/libdb*.dylib; do
+              while IFS= read -r dependency; do
+                test -f "dist/$name/$(basename "$dependency")"
+                install_name_tool -change "$dependency" "@loader_path/$(basename "$dependency")" "$target"
+              done < <(otool -L "$target" | awk '/\/.*berkeley-db@5\/.*[.]dylib/ {print $1}')
+              if [[ "$target" == *.dylib ]]; then
+                install_name_tool -id "@loader_path/$(basename "$target")" "$target"
+              fi
+              codesign --force --sign - "$target"
+            done
+            otool -L "dist/$name/nexus" | tee "dist/$name/RUNTIME_DEPENDENCIES.txt"
+            ! grep -q 'berkeley-db@5' "dist/$name/RUNTIME_DEPENDENCIES.txt"
+            cp "$(brew --prefix openssl@3)/LICENSE.txt" "dist/$name/third-party-licenses/openssl.txt"
+            curl -fsSL https://download.oracle.com/berkeley-db/db-5.3.28.tar.gz -o "$RUNNER_TEMP/db.tar.gz"
+            echo 'e0a992d740709892e81f9d93f06daf305cf73fb81b545afe72478043172c3628  '"$RUNNER_TEMP/db.tar.gz" | shasum -a 256 -c
+            tar -xOf "$RUNNER_TEMP/db.tar.gz" db-5.3.28/LICENSE > "dist/$name/third-party-licenses/berkeley-db.txt"
+            python3 scripts/check-node-release.py "dist/$name/nexus" '5.1.7-rc6 build 6'
+          fi
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-node-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-windows-node:
+    name: Build nexus.exe portable ZIP
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            base-devel
+            git
+            make
+            zip
+            python
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-db
+            mingw-w64-x86_64-miniupnpc
+            mingw-w64-x86_64-zlib
+
+      - name: Build nexus.exe
+        run: |
+          make -f makefile.cli clean || true
+          make -f makefile.cli -j"$(nproc)" \
+            OPENSSL_LIB_PATH=/mingw64/lib \
+            OPENSSL_INCLUDE_PATH=/mingw64/include \
+            BDB_LIB_PATH=/mingw64/lib \
+            BDB_INCLUDE_PATH=/mingw64/include \
+            MINIUPNPC_LIB_PATH=/mingw64/lib \
+            MINIUPNPC_INCLUDE_PATH=/mingw64/include
+
+      - name: Inspect runtime dependencies
+        run: |
+          test -f release/nexus.exe
+          ldd release/nexus.exe
+          python scripts/check-node-release.py release/nexus.exe '5.1.7-rc6 build 6'
+
+      - name: Package portable ZIP
+        env:
+          VERSION: ${{ inputs.version || '5.1.7-rc6-build6' }}
+        run: |
+          scripts/package-windows-node-release.sh release/nexus.exe
+          safe_version="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '-')"
+          test -f "dist/nexus-node-windows-x86_64-$safe_version/third-party-licenses/db/LICENSE"
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-node-windows
+          path: |
+            dist/nexus-node-windows-x86_64-*.zip
+            dist/nexus-node-windows-x86_64-*.zip.sha256
+          if-no-files-found: error

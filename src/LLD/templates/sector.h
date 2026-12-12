@@ -17,6 +17,7 @@ ________________________________________________________________________________
 
 
 #include <LLD/include/enum.h>
+#include <LLD/include/storage_files.h>
 #include <LLD/include/version.h>
 #include <LLD/templates/key.h>
 #include <LLD/templates/transaction.h>
@@ -33,6 +34,7 @@ ________________________________________________________________________________
 #include <atomic>
 #include <thread>
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
 
 namespace LLD
@@ -88,10 +90,11 @@ namespace LLD
         std::condition_variable CONDITION;
 
     protected:
-        /* Mutex for Thread Synchronization.
-            TODO: Lock Mutex based on Read / Writes on a per Sector Basis.
-            Will allow higher efficiency for thread concurrency. */
-        std::mutex SECTOR_MUTEX;
+        /* Reader-writer mutex for Thread Synchronization.
+            Uses std::shared_mutex so that read operations (Get, GetBatch)
+            acquire shared_lock (concurrent readers allowed) while write
+            operations (Update, Force, Delete) acquire unique_lock (exclusive). */
+        mutable std::shared_mutex SECTOR_MUTEX;
         std::mutex BUFFER_MUTEX;
         std::mutex TRANSACTION_MUTEX;
 
@@ -125,6 +128,8 @@ namespace LLD
         mutable uint32_t nCurrentFile;
         mutable uint32_t nCurrentFileSize;
 
+        bool fDatachainUsable{false};
+
 
         /* Cache Writer Thread. */
         std::thread CacheWriterThread;
@@ -157,6 +162,9 @@ namespace LLD
         /** Database Flags. **/
         uint8_t nFlags;
 
+    private:
+
+        void Initialize(uint64_t nBuckets);
 
     public:
 
@@ -170,12 +178,10 @@ namespace LLD
         virtual ~SectorDatabase();
 
 
-        /** Initialize
-         *
-         *  Initialize Sector Database.
-         *
-         **/
-        void Initialize();
+        /** Whether the datachain or keychain has records or could not be verified empty. **/
+        bool HasStoredRecords() const;
+
+        bool IsUsable() const { return fDatachainUsable && pSectorKeys->IsUsable(); }
 
 
         /** Exists
@@ -347,7 +353,7 @@ namespace LLD
             {
                 /* Get our path to use. */
                 const std::string strPath =
-                    debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), nFile);
+                    NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, nFile);
 
                 /* Check filesize. */
                 const int64_t nFileSize =
@@ -374,7 +380,7 @@ namespace LLD
                     ssData.resize(nBufferSize);
 
                     {
-                        LOCK(SECTOR_MUTEX);
+                        SHARED_LOCK(SECTOR_MUTEX);
 
                         /* Seek stream to beginning. */
                         stream.seekg(nFilePos, std::ios::beg);
@@ -796,6 +802,16 @@ namespace LLD
          *
          **/
         void Meter();
+
+
+        /** HasTransaction
+         *
+         *  Check if a physical database transaction is currently open.
+         *
+         *  @return True if a transaction is open, false otherwise.
+         *
+         **/
+        bool HasTransaction();
 
 
         /** TxnBegin

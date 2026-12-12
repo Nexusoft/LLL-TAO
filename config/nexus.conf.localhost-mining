@@ -1,0 +1,40 @@
+# Localhost mining example. Copy to the node data directory as nexus.conf,
+# replace every placeholder, and protect the file before starting the node.
+daemon=0
+rpcuser=REPLACE_WITH_SECURE_RANDOM_RPC_USER
+rpcpassword=REPLACE_WITH_SECURE_RANDOM_RPC_PASSWORD
+apiuser=REPLACE_WITH_SECURE_RANDOM_API_USER
+apipassword=REPLACE_WITH_SECURE_RANDOM_API_PASSWORD
+
+# These settings control P2P, not mining access.
+listen=1
+maxconnections=16
+# Explicit localhost entries retained for reference; loopback is already allowed.
+llpallowip=127.0.0.1:9323
+llpallowip=127.0.0.1:8323
+
+# Historical VPN entries, retained for reference only. NODE5 matches the
+# peer's source IPv4 address, not a bind address; 0.0.0.0 is not a wildcard.
+#llpallowip=0.0.0.0:9323
+#llpallowip=0.0.0.0:8323
+# For remote miners use their actual VPN source IP and a port-scoped entry.
+# See docs/reference/nexus.conf.md and restrict access at the firewall.
+mining=1
+miningport=9323
+legacyminingport=8323
+# Retained for transition reference; NODE5 has no known reader for this flag.
+falcon=1
+miningthreads=4
+miningstatelesstimeout=300
+mininglegacytimeout=300
+verbose=2
+
+# Linux Noise-capable node and miner only; disables plaintext mining on both
+# ports. Read encrypted-mining-transports.md before enabling.
+#miningnoise=1
+
+# For unattended mining with an existing sigchain, configure these privately:
+#autologin=1
+#username=YOUR_SIGCHAIN_USERNAME
+#password=YOUR_SIGCHAIN_PASSWORD
+#pin=YOUR_SIGCHAIN_PIN

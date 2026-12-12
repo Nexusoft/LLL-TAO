@@ -413,7 +413,11 @@ int oldmain(int argc, char** argv)
     return 0;
 
     /* Initialize LLD. */
-    LLD::Initialize();
+    if(!LLD::Initialize())
+    {
+        LLD::Shutdown();
+        return EXIT_FAILURE;
+    }
 
     uint32_t nScannedCount = 0;
 

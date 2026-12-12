@@ -22,6 +22,7 @@ ________________________________________________________________________________
 #include <Util/include/filesystem.h>
 #include <Util/include/hex.h>
 
+#include <fstream>
 #include <functional>
 
 namespace LLD
@@ -41,7 +42,7 @@ namespace LLD
     , strName(strNameIn)
     , runtime()
     , pTransaction(nullptr)
-    , pSectorKeys(new KeychainType((config::GetDataDir() + strName + "/keychain/"), nFlagsIn, nBucketsIn))
+    , pSectorKeys(nullptr)
     , cachePool(new CacheType(nCacheIn))
     , fileCache(new TemplateLRU<uint32_t, std::fstream*>(8))
     , nCurrentFile(0)
@@ -62,7 +63,7 @@ namespace LLD
             nFlags |= FLAGS::READONLY;
 
         /* Initialize the Database. */
-        Initialize();
+        Initialize(nBucketsIn);
 
         if(config::GetBoolArg("-runtime", false))
         {
@@ -104,8 +105,14 @@ namespace LLD
 
     /*  Initialize Sector Database. */
     template<class KeychainType, class CacheType>
-    void SectorDatabase<KeychainType, CacheType>::Initialize()
+    void SectorDatabase<KeychainType, CacheType>::Initialize(uint64_t nBuckets)
     {
+        fDatachainUsable = false;
+        nCurrentFile = 0;
+        nCurrentFileSize = 0;
+        std::vector<uint64_t> vSectorSizes;
+        bool fHasSectorData = false;
+
         /* Create directories if they don't exist yet. */
         if(nFlags & FLAGS::CREATE && !filesystem::exists(strBaseLocation) && filesystem::create_directories(strBaseLocation))
             debug::log(0, FUNCTION, "Generated Path ", strBaseLocation);
@@ -114,35 +121,69 @@ namespace LLD
         while(true)
         {
             /* Get our current file's path. */
-            const std::string& strPath =
-                debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), nCurrentFile);
+            const std::string strPath = NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, nCurrentFile);
 
             /* Build a stream object now. */
             const int64_t nSize = filesystem::size(strPath);
             if(nSize == -1)
             {
-                /* Assign the Current Size and File. */
-                if(nCurrentFile > 0)
-                    --nCurrentFile;
-                else
-                {
-                    /* Create a new file if it doesn't exist. */
-                    std::ofstream cStream(strPath, std::ios::binary | std::ios::out | std::ios::trunc);
-                    cStream.close();
-                }
-
+                /* An unreadable sector or a gap before a later sector is not end-of-data. */
+                fDatachainUsable = NoNumberedFilesFrom(strBaseLocation, SECTOR_FILE_PREFIX, nCurrentFile);
+                if(!fDatachainUsable)
+                    debug::error(FUNCTION, "missing or unreadable sector ", strPath);
                 break;
             }
 
             /* Get the Binary Size. */
             nCurrentFileSize = nSize;
+            vSectorSizes.push_back(nSize);
+            fHasSectorData |= nSize != 0;
 
             /* Increment the Current File */
             ++nCurrentFile;
         }
 
+        /* Do not recreate a lost keychain over surviving sector data. */
+        pSectorKeys = new KeychainType(config::GetDataDir() + strName + "/keychain/", nFlags, nBuckets,
+                                      fDatachainUsable && !fHasSectorData, &vSectorSizes);
+
+        if(nCurrentFile > 0)
+            --nCurrentFile;
+        else if(fDatachainUsable)
+        {
+            const auto first = NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, 0);
+            if(pSectorKeys->MayHaveRecords())
+            {
+                fDatachainUsable = false;
+                debug::error(FUNCTION, "missing first sector with existing or unreadable keychain ", first);
+            }
+            else
+            {
+                std::ofstream stream(first, std::ios::binary | std::ios::out | std::ios::trunc);
+                stream.close();
+                if(!stream)
+                {
+                    fDatachainUsable = false;
+                    debug::error(FUNCTION, "could not create first sector ", first);
+                }
+            }
+        }
+
         pTransaction = nullptr;
         fInitialized = true;
+    }
+
+
+    template<class KeychainType, class CacheType>
+    bool SectorDatabase<KeychainType, CacheType>::HasStoredRecords() const
+    {
+        {
+            SHARED_LOCK(SECTOR_MUTEX);
+            if(!fDatachainUsable || nCurrentFile != 0 || nCurrentFileSize != 0)
+                return true;
+        }
+
+        return pSectorKeys->MayHaveRecords();
     }
 
 
@@ -162,41 +203,30 @@ namespace LLD
         if(pSectorKeys->Get(vKey, cKey))
         {
             {
-                LOCK(SECTOR_MUTEX);
+                SHARED_LOCK(SECTOR_MUTEX);
 
-                /* Find the file stream for LRU cache. */
-                std::fstream* pstream;
-                if(!fileCache->Get(cKey.nSectorFile, pstream))
-                {
-                    /* Set the new stream pointer. */
-                    pstream = new std::fstream(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), cKey.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
-                    if(!pstream->is_open())
-                    {
-                        delete pstream;
-                        return debug::error(FUNCTION, "couldn't create stream file");
-                    }
+                /* Use a private read-only stream so that multiple readers can
+                 * proceed concurrently under the shared_lock without racing on
+                 * the shared fileCache's fstream seek/read state. */
+                std::ifstream stream(
+                    NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, cKey.nSectorFile),
+                    std::ios::in | std::ios::binary);
 
-                    /* If file not found add to LRU cache. */
-                    fileCache->Put(cKey.nSectorFile, pstream);
-                }
-
-                /* Check stream file is still open. */
-                if(!pstream->is_open())
-                    pstream->open(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), cKey.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
+                if(!stream.is_open())
+                    return debug::error(FUNCTION, "couldn't open stream file for read");
 
                 /* Get compact size from record. */
                 uint64_t nSize = GetSizeOfCompactSize(cKey.nSectorSize);
 
                 /* Seek to the Sector Position on Disk. */
-                pstream->seekg(cKey.nSectorStart + nSize, std::ios::beg);
+                stream.seekg(cKey.nSectorStart + nSize, std::ios::beg);
 
                 /* Resize for proper record length. */
                 vData.resize(cKey.nSectorSize - nSize);
 
                 /* Read the State and Size of Sector Header. */
-                if(!pstream->read((char*) &vData[0], vData.size()))
-                    return debug::error(FUNCTION, "only ", pstream->gcount(), "/", vData.size(), " bytes read");
-
+                if(!stream.read((char*) &vData[0], vData.size()))
+                    return debug::error(FUNCTION, "only ", stream.gcount(), "/", vData.size(), " bytes read");
             }
 
             /* Add to cache */
@@ -220,7 +250,7 @@ namespace LLD
     bool SectorDatabase<KeychainType, CacheType>::Get(const SectorKey& cKey, std::vector<uint8_t>& vData)
     {
         {
-            LOCK(SECTOR_MUTEX);
+            SHARED_LOCK(SECTOR_MUTEX);
 
             nBytesRead += static_cast<uint32_t>(cKey.vKey.size() + vData.size());
 
@@ -228,40 +258,30 @@ namespace LLD
             if(cachePool->Get(cKey.vKey, vData))
                 return true;
 
-            /* Find the file stream for LRU cache. */
-            std::fstream *pstream;
-            if(!fileCache->Get(cKey.nSectorFile, pstream))
-            {
-                /* Set the new stream pointer. */
-                pstream = new std::fstream(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), cKey.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
-                if(!pstream->is_open())
-                {
-                    delete pstream;
-                    return false;
-                }
+            /* Use a private read-only stream so that multiple readers can
+             * proceed concurrently under the shared_lock without racing on
+             * the shared fileCache's fstream seek/read state. */
+            std::ifstream stream(
+                NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, cKey.nSectorFile),
+                std::ios::in | std::ios::binary);
 
-                /* If file not found add to LRU cache. */
-                fileCache->Put(cKey.nSectorFile, pstream);
-            }
-
-            /* Check stream file is still open. */
-            if(!pstream->is_open())
-                pstream->open(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), cKey.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
+            if(!stream.is_open())
+                return false;
 
             /* Get compact size from record. */
             uint64_t nSize = GetSizeOfCompactSize(cKey.nSectorSize);
 
             /* Seek to the Sector Position on Disk. */
-            pstream->seekg(cKey.nSectorStart + nSize, std::ios::beg);
+            stream.seekg(cKey.nSectorStart + nSize, std::ios::beg);
 
             /* Resize for proper record length. */
             vData.resize(cKey.nSectorSize - nSize);
 
             /* Read the State and Size of Sector Header. */
-            if(!pstream->read((char*) &vData[0], vData.size()))
-                return debug::error(FUNCTION, "only ", pstream->gcount(), "/", vData.size(), " bytes read");
+            if(!stream.read((char*) &vData[0], vData.size()))
+                return debug::error(FUNCTION, "only ", stream.gcount(), "/", vData.size(), " bytes read");
 
-            /* Verboe output. */
+            /* Verbose output. */
             if(config::nVerbose >= 5)
                 debug::log(5, FUNCTION, "Current File: ", cKey.nSectorFile,
                     " | Current File Size: ", cKey.nSectorStart, "\n", HexStr(vData.begin(), vData.end(), true));
@@ -291,14 +311,14 @@ namespace LLD
         cachePool->Put(key, vKey, vData, false);
 
         {
-            LOCK(SECTOR_MUTEX);
+            WRITE_LOCK(SECTOR_MUTEX);
 
             /* Find the file stream for LRU cache. */
             std::fstream* pstream;
             if(!fileCache->Get(key.nSectorFile, pstream))
             {
                 /* Set the new stream pointer. */
-                pstream = new std::fstream(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
+                pstream = new std::fstream(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
                 if(!pstream->is_open())
                 {
                     delete pstream;
@@ -311,7 +331,7 @@ namespace LLD
 
             /* Check stream file is still open. */
             if(!pstream->is_open())
-                pstream->open(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
+                pstream->open(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
 
             /* If it is a New Sector, Assign a Binary Position. */
             pstream->seekp(key.nSectorStart, std::ios::beg);
@@ -345,9 +365,12 @@ namespace LLD
     {
         if(nFlags & FLAGS::APPEND || !Update(vKey, vData))
         {
+            /* Sector key built inside the lock so that nCurrentFile and
+             * nCurrentFileSize are read and updated atomically. */
+            SectorKey key;
 
             {
-                LOCK(SECTOR_MUTEX);
+                WRITE_LOCK(SECTOR_MUTEX);
 
                 /* Create new file if above current file size. */
                 if(nCurrentFileSize > MAX_SECTOR_FILE_SIZE)
@@ -359,7 +382,7 @@ namespace LLD
 
                     std::ofstream stream
                     (
-                        debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), nCurrentFile),
+                        NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, nCurrentFile),
                         std::ios::out | std::ios::binary | std::ios::trunc
                     );
                     stream.close();
@@ -370,7 +393,7 @@ namespace LLD
                 if(!fileCache->Get(nCurrentFile, pstream))
                 {
                     /* Set the new stream pointer. */
-                    pstream = new std::fstream(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), nCurrentFile), std::ios::in | std::ios::out | std::ios::binary);
+                    pstream = new std::fstream(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, nCurrentFile), std::ios::in | std::ios::out | std::ios::binary);
                     if(!pstream->is_open())
                     {
                         delete pstream;
@@ -383,7 +406,7 @@ namespace LLD
 
                 /* Check stream file is still open. */
                 if(!pstream->is_open())
-                    pstream->open(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), nCurrentFile), std::ios::in | std::ios::out | std::ios::binary);
+                    pstream->open(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, nCurrentFile), std::ios::in | std::ios::out | std::ios::binary);
 
                 /* If it is a New Sector, Assign a Binary Position. */
                 pstream->seekp(nCurrentFileSize, std::ios::beg);
@@ -396,31 +419,32 @@ namespace LLD
                     return debug::error(FUNCTION, "only ", pstream->gcount(), "/", vData.size(), " bytes written");
 
                 pstream->flush();
+
+                /* Get current size */
+                const uint64_t nSize =
+                    (vData.size() + GetSizeOfCompactSize(vData.size()));
+
+                /* Create the Sector Key while still holding the lock so that
+                 * nCurrentFile and nCurrentFileSize are consistent. */
+                key = SectorKey(STATE::READY, vKey, static_cast<uint16_t>(nCurrentFile),
+                                nCurrentFileSize, static_cast<uint32_t>(nSize));
+
+                /* Increment the current filesize (now inside lock). */
+                nCurrentFileSize += static_cast<uint32_t>(nSize);
+
+                /* Records flushed indicator. */
+                ++nRecordsFlushed;
+                nBytesWrote += static_cast<uint32_t>(nSize);
             }
 
-            /* Get current size */
-            const uint64_t nSize =
-                (vData.size() + GetSizeOfCompactSize(vData.size()));
-
-            /* Create a new Sector Key. */
-            const SectorKey key(STATE::READY, vKey, static_cast<uint16_t>(nCurrentFile),
-                            nCurrentFileSize, static_cast<uint32_t>(nSize));
-
-            /* Increment the current filesize */
-            nCurrentFileSize += static_cast<uint32_t>(nSize);
-
-            /* Records flushed indicator. */
-            ++nRecordsFlushed;
-            nBytesWrote += static_cast<uint32_t>(nSize);
-
-            /* Assign the Key to Keychain. */
+            /* Assign the Key to Keychain (has its own internal synchronization). */
             if(!pSectorKeys->Put(key))
                 return debug::error(FUNCTION, "failed to write key to keychain");
 
             /* Write the data into the memory cache. */
             cachePool->Put(key, vKey, vData, false);
 
-            /* Verboe output. */
+            /* Verbose output. */
             if(config::nVerbose >= 5)
                 debug::log(5, FUNCTION, "Current File: ", key.nSectorFile,
                     " | Current File Size: ", key.nSectorStart, "\n", HexStr(vData.begin(), vData.end(), true));
@@ -478,14 +502,14 @@ namespace LLD
             return true;
 
         {
-            LOCK(SECTOR_MUTEX);
+            WRITE_LOCK(SECTOR_MUTEX);
 
             /* Find the file stream for LRU cache. */
             std::fstream* pstream;
             if(!fileCache->Get(key.nSectorFile, pstream))
             {
                 /* Set the new stream pointer. */
-                pstream = new std::fstream(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
+                pstream = new std::fstream(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
                 if(!pstream->is_open())
                 {
                     delete pstream;
@@ -498,7 +522,7 @@ namespace LLD
 
             /* Check stream file is still open. */
             if(!pstream->is_open())
-                pstream->open(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
+                pstream->open(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, key.nSectorFile), std::ios::in | std::ios::out | std::ios::binary);
 
             /* Seek to write at specific location. */
             pstream->seekp(key.nSectorStart + GetSizeOfCompactSize(key.nSectorSize), std::ios::beg);
@@ -574,7 +598,7 @@ namespace LLD
                 nCurrentFileSize = 0;
 
                 /* Create a new file for next writes. */
-                std::fstream stream(debug::safe_printstr(strBaseLocation, "_block.", std::setfill('0'), std::setw(5), nCurrentFile), std::ios::out | std::ios::binary | std::ios::trunc);
+                std::fstream stream(NumberedFile(strBaseLocation, SECTOR_FILE_PREFIX, nCurrentFile), std::ios::out | std::ios::binary | std::ios::trunc);
                 stream.close();
             }
 
@@ -645,18 +669,32 @@ namespace LLD
     }
 
 
+    /*  Check if a physical database transaction is currently open. */
+    template<class KeychainType, class CacheType>
+    bool SectorDatabase<KeychainType, CacheType>::HasTransaction()
+    {
+        LOCK(TRANSACTION_MUTEX);
+
+        return (pTransaction != nullptr);
+    }
+
+
     /*  Start a database transaction. */
     template<class KeychainType, class CacheType>
     void SectorDatabase<KeychainType, CacheType>::TxnBegin()
     {
         LOCK(TRANSACTION_MUTEX);
 
+        /* Allocate before replacing the journal. A failed allocation must not
+         * leave a deleted pointer for the begin rollback to release. */
+        SectorTransaction* pNext = new SectorTransaction();
+
         /* Delete a previous database transaction pointer if applicable. */
         if(pTransaction)
             delete pTransaction;
 
         /* Create the new Database Transaction Object. */
-        pTransaction = new SectorTransaction();
+        pTransaction = pNext;
     }
 
 
@@ -825,6 +863,7 @@ namespace LLD
                 ssJournal >> vKey;
 
                 /* Write the key. */
+                pTransaction->setErasedData.erase(vKey);
                 pTransaction->setKeychain.insert(vKey);
 
                 /* Debug output. */
@@ -841,6 +880,7 @@ namespace LLD
                 ssJournal >> vData;
 
                 /* Write the sector data. */
+                pTransaction->setErasedData.erase(vKey);
                 pTransaction->mapTransactions[vKey] = vData;
 
                 /* Debug output. */
@@ -857,6 +897,7 @@ namespace LLD
                 ssJournal >> vIndex;
 
                 /* Set the indexing key. */
+                pTransaction->setErasedData.erase(vKey);
                 pTransaction->mapIndex[vKey] = vIndex;
 
                 /* Debug output. */
